@@ -79,6 +79,31 @@ enum class TransportChannel(val label: String) {
     BLE("Bluetooth LE")
 }
 
+enum class ConnectionMode(
+    val label: String,
+    val shortLabel: String,
+    val subtitle: String
+) {
+    AUTO(
+        label = "Tự động (LAN + BLE)",
+        shortLabel = "Tự động",
+        subtitle = "Ưu tiên Wi-Fi / LAN tốc độ cao, tự chuyển BLE khi không chung Wi-Fi"
+    ),
+    LAN_ONLY(
+        label = "Chỉ Wi-Fi / LAN",
+        shortLabel = "Wi-Fi / LAN",
+        subtitle = "Chỉ dùng Wi-Fi / Hotspot LAN, tắt quét & phát Bluetooth LE"
+    ),
+    BLE_ONLY(
+        label = "Chỉ Bluetooth LE",
+        shortLabel = "BLE",
+        subtitle = "Chỉ dùng Bluetooth LE khi 2 máy dùng SIM 4G riêng"
+    );
+
+    val allowsLan: Boolean get() = this != BLE_ONLY
+    val allowsBle: Boolean get() = this != LAN_ONLY
+}
+
 @Immutable
 data class DiscoveredBox(
     val id: String,

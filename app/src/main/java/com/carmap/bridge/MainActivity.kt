@@ -56,6 +56,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.lifecycleScope
 import com.carmap.bridge.data.BridgeRepository
 import com.carmap.bridge.launcher.MapIntentLauncher
+import com.carmap.bridge.model.ConnectionMode
 import com.carmap.bridge.model.DeviceRole
 import com.carmap.bridge.model.LinkKind
 import com.carmap.bridge.model.MapProvider
@@ -659,22 +660,24 @@ class MainActivity : ComponentActivity() {
                                             if (enable) BoxWatchdogJobService.schedule(this@MainActivity)
                                             else BoxWatchdogJobService.cancel(this@MainActivity)
                                         },
-                                        onToggleBle = { enable ->
-                                            BridgeRepository.setBleEnabled(enable)
+                                        onSelectConnectionMode = { mode ->
+                                            BridgeRepository.setConnectionMode(mode)
                                             val curState = BridgeRepository.state.value
                                             if (curState.roleConfigured && curState.role == DeviceRole.CAR_BOX_RECEIVER) {
-                                                BoxReceiverService.refreshBle(this@MainActivity)
+                                                BoxReceiverService.refreshTransport(this@MainActivity)
                                             } else {
-                                                CarBridgeConnectionManager.refreshBle(enable || curState.proximityOnly2m)
+                                                CarBridgeConnectionManager.applyConnectionMode(this@MainActivity, mode)
                                             }
                                         },
                                         onToggleProximity2m = { enable ->
                                             BridgeRepository.setProximityOnly2m(enable)
-                                            if (enable && !BridgeRepository.state.value.bleEnabled) {
-                                                BridgeRepository.setBleEnabled(true)
+                                            if (enable && BridgeRepository.state.value.connectionMode == ConnectionMode.LAN_ONLY) {
+                                                BridgeRepository.setConnectionMode(ConnectionMode.AUTO)
+                                                CarBridgeConnectionManager.applyConnectionMode(this@MainActivity, ConnectionMode.AUTO)
+                                            } else {
+                                                CarBridgeConnectionManager.refreshBle(enable || BridgeRepository.state.value.connectionMode.allowsBle)
+                                                CarBridgeConnectionManager.probeNow()
                                             }
-                                            CarBridgeConnectionManager.refreshBle(enable || BridgeRepository.state.value.bleEnabled)
-                                            CarBridgeConnectionManager.probeNow()
                                         },
                                         onToggleAutoConnectOnCarBt = { enable ->
                                             BridgeRepository.setAutoConnectOnCarBt(enable)
@@ -683,11 +686,12 @@ class MainActivity : ComponentActivity() {
                                             scope.launch {
                                                 CarBridgeConnectionManager.probeNow()
                                                 val reconnected = CarBridgeConnectionManager.fastReconnectSavedEndpoints(this@MainActivity)
+                                                val modeLabel = BridgeRepository.state.value.connectionMode.shortLabel
                                                 BridgeRepository.setStatusBanner(
                                                     if (reconnected != null) {
                                                         "Đã kết nối lại ${reconnected.name} (${reconnected.channel.label})"
                                                     } else {
-                                                        "Đang dò lại Android Box qua LAN / BLE..."
+                                                        "Đang dò lại Android Box ($modeLabel)..."
                                                     }
                                                 )
                                             }

@@ -3,6 +3,7 @@ package com.carmap.bridge.data
 import android.content.Context
 import android.content.SharedPreferences
 import android.os.UserManager
+import com.carmap.bridge.model.ConnectionMode
 import com.carmap.bridge.model.DeviceRole
 import com.carmap.bridge.model.DiscoveredBox
 import com.carmap.bridge.model.LinkKind
@@ -47,6 +48,7 @@ object AppPreferences {
     private const val KEY_PAIRING_PIN = "pairing_pin"
     private const val KEY_BLE_ENABLED = "ble_enabled"
     private const val KEY_PREFER_BLE = "prefer_ble"
+    private const val KEY_CONNECTION_MODE = "connection_mode"
     private const val KEY_PROXIMITY_ONLY_2M = "proximity_only_2m"
     private const val KEY_AUTO_CONNECT_PHONE = "auto_connect_on_car_bt"
     private const val KEY_LAST_LAN_HOST = "last_known_lan_host"
@@ -68,6 +70,7 @@ object AppPreferences {
     private const val KEY_PAIRED_PORT = "paired_port"
     private const val KEY_PAIRED_CHANNEL = "paired_channel"
     private const val KEY_PAIRED_BLE = "paired_ble_addr"
+    private const val KEY_RECENT_BOXES_JSON = "recent_boxes_json"
 
     private const val KEY_HISTORY_JSON = "transfer_history_json"
     private const val KEY_SAVED_PLACES_JSON = "saved_places_json"
@@ -205,6 +208,27 @@ object AppPreferences {
         val lastBleAddr = p.getString(KEY_LAST_BLE_ADDR, null)
             ?: pairedBox?.bleAddress
 
+        val legacyBleEnabled = p.getBoolean(KEY_BLE_ENABLED, true)
+        val legacyPreferBle = p.getBoolean(KEY_PREFER_BLE, false)
+        val rawMode = p.getString(KEY_CONNECTION_MODE, null)
+        val connectionMode = if (!rawMode.isNullOrBlank()) {
+            runCatching { ConnectionMode.valueOf(rawMode) }.getOrDefault(ConnectionMode.AUTO)
+        } else {
+            when {
+                !legacyBleEnabled -> ConnectionMode.LAN_ONLY
+                legacyPreferBle -> ConnectionMode.BLE_ONLY
+                else -> ConnectionMode.AUTO
+            }
+        }
+        val parsedRecent = parseRecentBoxesJson(p.getString(KEY_RECENT_BOXES_JSON, null))
+        val recentBoxes = if (parsedRecent.isNotEmpty()) {
+            parsedRecent
+        } else if (pairedBox != null && !pairedBox.isLocalDemo) {
+            listOf(pairedBox)
+        } else {
+            emptyList()
+        }
+
         return BridgeUiState(
             themeMode = theme,
             role = role,
@@ -218,8 +242,9 @@ object AppPreferences {
             lastKnownBleAddress = lastBleAddr,
             boxName = p.getString(KEY_BOX_NAME, "Android Box Mazda CX-5") ?: "Android Box Mazda CX-5",
             pairingPin = p.getString(KEY_PAIRING_PIN, "2689") ?: "2689",
-            bleEnabled = p.getBoolean(KEY_BLE_ENABLED, true),
-            preferBleOverLan = p.getBoolean(KEY_PREFER_BLE, false),
+            connectionMode = connectionMode,
+            bleEnabled = connectionMode.allowsBle,
+            preferBleOverLan = connectionMode == ConnectionMode.BLE_ONLY,
             proximityOnly2m = p.getBoolean(KEY_PROXIMITY_ONLY_2M, false),
             rootModeEnabled = p.getBoolean(KEY_ROOT_MODE_ENABLED, false),
             rootAutoSplitScreen = p.getBoolean(KEY_ROOT_AUTO_SPLIT, false),
@@ -229,7 +254,8 @@ object AppPreferences {
             preferYouTubeMusicOnBox = p.getBoolean(KEY_PREFER_YT_MUSIC_ON_BOX, true),
             simulatePreviewOnEmulator = p.getBoolean(KEY_SIMULATE_PREVIEW, false),
             boxPreferredTarget = boxTarget,
-            pairedBox = pairedBox
+            pairedBox = pairedBox,
+            recentBoxes = recentBoxes
         )
     }
 
@@ -247,8 +273,9 @@ object AppPreferences {
         editor.putBoolean(KEY_AUTO_START_ON_BOOT, state.autoStartOnBoot)
         editor.putString(KEY_BOX_NAME, state.boxName)
         editor.putString(KEY_PAIRING_PIN, state.pairingPin)
-        editor.putBoolean(KEY_BLE_ENABLED, state.bleEnabled)
-        editor.putBoolean(KEY_PREFER_BLE, state.preferBleOverLan)
+        editor.putString(KEY_CONNECTION_MODE, state.connectionMode.name)
+        editor.putBoolean(KEY_BLE_ENABLED, state.connectionMode.allowsBle)
+        editor.putBoolean(KEY_PREFER_BLE, state.connectionMode == ConnectionMode.BLE_ONLY)
         editor.putBoolean(KEY_PROXIMITY_ONLY_2M, state.proximityOnly2m)
         editor.putBoolean(KEY_AUTO_CONNECT_PHONE, state.autoConnectOnCarBt)
         if (!state.lastKnownLanHost.isNullOrBlank()) {
@@ -266,6 +293,7 @@ object AppPreferences {
         editor.putBoolean(KEY_ROOT_AUTO_RADIOS, state.rootAutoEnableRadios)
         editor.putBoolean(KEY_SIMULATE_PREVIEW, state.simulatePreviewOnEmulator)
         editor.putString(KEY_BOX_TARGET, state.boxPreferredTarget.name)
+        editor.putString(KEY_RECENT_BOXES_JSON, serializeRecentBoxes(state.recentBoxes))
 
         val box = state.pairedBox
         if (box != null && !box.isLocalDemo && box.host != "127.0.0.1") {
@@ -553,6 +581,123 @@ object AppPreferences {
         put("ts", pin.savedAtMs)
         put("label", pin.label)
     }.toString()
+
+    fun clearStoredBoxReferences(
+        context: Context,
+        deletedBox: DiscoveredBox?,
+        replacement: DiscoveredBox?,
+        updatedRecent: List<DiscoveredBox>
+    ) {
+        if (!isUserUnlocked(context)) return
+        synchronized(writeLock) {
+            val applyCleanup: (SharedPreferences) -> Unit = { store ->
+                val ed = store.edit()
+                ed.putString(KEY_RECENT_BOXES_JSON, serializeRecentBoxes(updatedRecent))
+
+                if (replacement != null && !replacement.isLocalDemo && replacement.host != "127.0.0.1") {
+                    ed.putString(KEY_PAIRED_ID, replacement.id)
+                    ed.putString(KEY_PAIRED_NAME, replacement.name)
+                    ed.putString(KEY_PAIRED_HOST, replacement.host)
+                    ed.putInt(KEY_PAIRED_PORT, replacement.port)
+                    ed.putString(KEY_PAIRED_CHANNEL, replacement.channel.name)
+                    ed.putString(KEY_PAIRED_BLE, replacement.bleAddress)
+                } else {
+                    ed.remove(KEY_PAIRED_ID)
+                    ed.remove(KEY_PAIRED_NAME)
+                    ed.remove(KEY_PAIRED_HOST)
+                    ed.remove(KEY_PAIRED_PORT)
+                    ed.remove(KEY_PAIRED_CHANNEL)
+                    ed.remove(KEY_PAIRED_BLE)
+                }
+
+                if (deletedBox == null) {
+                    ed.remove(KEY_LAST_LAN_HOST)
+                    ed.remove(KEY_LAST_LAN_PORT)
+                    ed.remove(KEY_LAST_BLE_ADDR)
+                } else {
+                    val savedLanHost = store.getString(KEY_LAST_LAN_HOST, null)
+                    if (savedLanHost != null && deletedBox.channel == TransportChannel.LAN && savedLanHost == deletedBox.host) {
+                        val nextLan = updatedRecent.firstOrNull {
+                            it.channel == TransportChannel.LAN && !it.isLocalDemo && it.host != "127.0.0.1"
+                        }
+                        if (nextLan != null) {
+                            ed.putString(KEY_LAST_LAN_HOST, nextLan.host)
+                            ed.putInt(KEY_LAST_LAN_PORT, nextLan.port)
+                        } else {
+                            ed.remove(KEY_LAST_LAN_HOST)
+                            ed.remove(KEY_LAST_LAN_PORT)
+                        }
+                    }
+                    val savedBle = store.getString(KEY_LAST_BLE_ADDR, null)
+                    val deletedBle = deletedBox.bleAddress ?: deletedBox.takeIf { it.channel == TransportChannel.BLE }?.host
+                    if (savedBle != null && deletedBle != null && savedBle.equals(deletedBle, ignoreCase = true)) {
+                        val nextBle = updatedRecent.firstNotNullOfOrNull { it.bleAddress?.takeIf { addr -> addr.isNotBlank() } }
+                        if (nextBle != null) {
+                            ed.putString(KEY_LAST_BLE_ADDR, nextBle)
+                        } else {
+                            ed.remove(KEY_LAST_BLE_ADDR)
+                        }
+                    }
+                }
+                ed.commit()
+            }
+
+            applyCleanup(prefs(context))
+            runCatching { bootPrefs(context) }.getOrNull()?.let { dp ->
+                runCatching { applyCleanup(dp) }
+            }
+        }
+    }
+
+    private fun serializeRecentBoxes(boxes: List<DiscoveredBox>): String {
+        val arr = JSONArray()
+        boxes.filterNot { it.isLocalDemo || it.host == "127.0.0.1" }
+            .distinctBy { "${it.channel.name}:${it.host}:${it.port}" }
+            .take(10)
+            .forEach { box ->
+                arr.put(
+                    JSONObject().apply {
+                        put("id", box.id)
+                        put("name", box.name)
+                        put("host", box.host)
+                        put("port", box.port)
+                        put("channel", box.channel.name)
+                        box.bleAddress?.takeIf { it.isNotBlank() }?.let { put("ble", it) }
+                    }
+                )
+            }
+        return arr.toString()
+    }
+
+    private fun parseRecentBoxesJson(raw: String?): List<DiscoveredBox> {
+        if (raw.isNullOrBlank()) return emptyList()
+        return runCatching {
+            val arr = JSONArray(raw)
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    val host = o.optString("host", "").trim()
+                    if (host.isBlank() || host == "127.0.0.1") continue
+                    val ch = runCatching {
+                        TransportChannel.valueOf(o.optString("channel", TransportChannel.LAN.name))
+                    }.getOrDefault(TransportChannel.LAN)
+                    val bleAddr = o.optString("ble", "").trim().takeIf { it.isNotBlank() }
+                        ?: if (ch == TransportChannel.BLE) host else null
+                    add(
+                        DiscoveredBox(
+                            id = o.optString("id", "recent-$host").ifBlank { "recent-$host" },
+                            name = o.optString("name", "Android Box").ifBlank { "Android Box" },
+                            host = host,
+                            port = o.optInt("port", BoxNetworkConstants.TCP_PORT),
+                            channel = ch,
+                            bleAddress = bleAddr,
+                            lastSeenMs = 0L
+                        )
+                    )
+                }
+            }.distinctBy { "${it.channel.name}:${it.host}:${it.port}" }.take(10)
+        }.getOrDefault(emptyList())
+    }
 
     private fun parseParkingPinJson(raw: String?): ParkingPin? {
         if (raw.isNullOrBlank()) return null

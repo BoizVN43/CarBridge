@@ -81,10 +81,12 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.carmap.bridge.data.BridgeRepository
 import com.carmap.bridge.data.BridgeUiState
+import com.carmap.bridge.model.ConnectionMode
 import com.carmap.bridge.model.LinkKind
 import com.carmap.bridge.model.MapProvider
 import com.carmap.bridge.model.ParsedMapLink
 import com.carmap.bridge.model.TransportChannel
+import com.carmap.bridge.network.CarBridgeConnectionManager
 import com.carmap.bridge.parser.MapLinkResolver
 import com.carmap.bridge.parser.MediaLinkHelper
 import com.carmap.bridge.ui.components.CockpitPill
@@ -535,105 +537,82 @@ private fun HeroBoxTargetCard(
 
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    val wifiSelected = !state.preferBleOverLan
-                    val bleSelected = state.preferBleOverLan
-                    CockpitPill(
-                        onClick = {
-                            BridgeRepository.setPreferBleOverLan(false)
-                            state.discoveredBoxes.firstOrNull {
-                                it.channel == TransportChannel.LAN && !it.isLocalDemo
-                            }?.let { BridgeRepository.selectPairedBox(context, it) }
-                            com.carmap.bridge.network.CarBridgeConnectionManager.probeNow()
-                            BridgeRepository.setStatusBanner("Ưu tiên kết nối Wi-Fi / LAN")
-                        },
-                        shape = RoundedCornerShape(12.dp),
-                        color = if (wifiSelected) Color(0x2E10B981) else Color(0x14FFFFFF),
-                        border = BorderStroke(
-                            1.dp,
-                            if (wifiSelected) Color(0xFF34D399) else Color(0x1FFFFFFF)
-                        ),
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(adaptive.dp(36f))
-                    ) {
-                        Row(
-                            horizontalArrangement = Arrangement.Center,
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.padding(horizontal = 8.dp)
-                        ) {
-                            Icon(
-                                Icons.Rounded.Wifi,
-                                contentDescription = null,
-                                tint = if (wifiSelected) Color(0xFF34D399) else Color(0xFF94A3B8),
-                                modifier = Modifier.size(14.dp)
-                            )
-                            Spacer(Modifier.width(5.dp))
-                            Text(
-                                text = "Wi-Fi / LAN",
-                                fontSize = adaptive.sp(11.5f),
-                                fontWeight = if (wifiSelected) FontWeight.Bold else FontWeight.SemiBold,
-                                color = if (wifiSelected) Color(0xFF34D399) else Color(0xFFCBD5E1),
-                                maxLines = 1
-                            )
+                    ConnectionMode.entries.forEach { mode ->
+                        val selected = state.connectionMode == mode
+                        val accentColor = when (mode) {
+                            ConnectionMode.AUTO -> Color(0xFF34D399)
+                            ConnectionMode.LAN_ONLY -> Color(0xFF22C55E)
+                            ConnectionMode.BLE_ONLY -> Color(0xFF38BDF8)
                         }
-                    }
-
-                    CockpitPill(
-                        onClick = {
-                            BridgeRepository.setPreferBleOverLan(true)
-                            if (!state.bleEnabled) {
-                                BridgeRepository.setBleEnabled(true)
-                            }
-                            com.carmap.bridge.network.CarBridgeConnectionManager.refreshBle(true)
-                            state.discoveredBoxes.firstOrNull {
-                                it.channel == TransportChannel.BLE
-                            }?.let { BridgeRepository.selectPairedBox(context, it) }
-                            BridgeRepository.setStatusBanner("Ưu tiên kết nối Bluetooth LE")
-                        },
-                        shape = RoundedCornerShape(12.dp),
-                        color = if (bleSelected) Color(0x2E38BDF8) else Color(0x14FFFFFF),
-                        border = BorderStroke(
-                            1.dp,
-                            if (bleSelected) Color(0xFF38BDF8) else Color(0x1FFFFFFF)
-                        ),
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(adaptive.dp(36f))
-                    ) {
-                        Row(
-                            horizontalArrangement = Arrangement.Center,
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.padding(horizontal = 8.dp)
+                        val fillBg = when (mode) {
+                            ConnectionMode.BLE_ONLY -> Color(0x2E38BDF8)
+                            else -> Color(0x2E10B981)
+                        }
+                        val modeIcon = when (mode) {
+                            ConnectionMode.AUTO -> Icons.Rounded.Bolt
+                            ConnectionMode.LAN_ONLY -> Icons.Rounded.Wifi
+                            ConnectionMode.BLE_ONLY -> Icons.Rounded.Bluetooth
+                        }
+                        CockpitPill(
+                            onClick = {
+                                BridgeRepository.setConnectionMode(mode)
+                                CarBridgeConnectionManager.applyConnectionMode(context, mode)
+                                BridgeRepository.setStatusBanner("Chế độ kết nối: ${mode.label}")
+                            },
+                            shape = RoundedCornerShape(12.dp),
+                            color = if (selected) fillBg else Color(0x14FFFFFF),
+                            border = BorderStroke(
+                                1.dp,
+                                if (selected) accentColor else Color(0x1FFFFFFF)
+                            ),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(adaptive.dp(36f))
                         ) {
-                            Icon(
-                                Icons.Rounded.Bluetooth,
-                                contentDescription = null,
-                                tint = if (bleSelected) Color(0xFF38BDF8) else Color(0xFF94A3B8),
-                                modifier = Modifier.size(14.dp)
-                            )
-                            Spacer(Modifier.width(5.dp))
-                            Text(
-                                text = "Bluetooth LE",
-                                fontSize = adaptive.sp(11.5f),
-                                fontWeight = if (bleSelected) FontWeight.Bold else FontWeight.SemiBold,
-                                color = if (bleSelected) Color(0xFF38BDF8) else Color(0xFFCBD5E1),
-                                maxLines = 1
-                            )
+                            Row(
+                                horizontalArrangement = Arrangement.Center,
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.padding(horizontal = 6.dp)
+                            ) {
+                                Icon(
+                                    modeIcon,
+                                    contentDescription = null,
+                                    tint = if (selected) accentColor else Color(0xFF94A3B8),
+                                    modifier = Modifier.size(13.dp)
+                                )
+                                Spacer(Modifier.width(4.dp))
+                                Text(
+                                    text = mode.shortLabel,
+                                    fontSize = adaptive.sp(11f),
+                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.SemiBold,
+                                    color = if (selected) accentColor else Color(0xFFCBD5E1),
+                                    maxLines = 1
+                                )
+                            }
                         }
                     }
                 }
 
-                if (state.discoveredBoxes.isNotEmpty()) {
+                val onlineKeys = state.discoveredBoxes.map { "${it.channel.name}:${it.host}:${it.port}" }.toSet()
+                val quickBoxes = (state.discoveredBoxes + state.recentBoxes)
+                    .distinctBy { "${it.channel.name}:${it.host}:${it.port}" }
+                    .filter { box ->
+                        box.isLocalDemo ||
+                            (state.connectionMode.allowsLan && box.channel == TransportChannel.LAN) ||
+                            (state.connectionMode.allowsBle && box.channel == TransportChannel.BLE)
+                    }
+                if (quickBoxes.isNotEmpty()) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
                             .horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        state.discoveredBoxes.forEach { box ->
+                        quickBoxes.forEach { box ->
                             val selected = activeBox?.host == box.host && activeBox.channel == box.channel
+                            val isOnline = "${box.channel.name}:${box.host}:${box.port}" in onlineKeys
                             CockpitPill(
                                 onClick = { BridgeRepository.selectPairedBox(context, box) },
                                 shape = RoundedCornerShape(999.dp),
@@ -645,18 +624,24 @@ private fun HeroBoxTargetCard(
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     Icon(
-                                        Icons.Rounded.WifiTethering,
+                                        if (box.channel == TransportChannel.BLE) Icons.Rounded.Bluetooth else Icons.Rounded.WifiTethering,
                                         contentDescription = null,
-                                        tint = if (selected) Color(0xFF34D399) else Color(0xFF94A3B8),
+                                        tint = if (selected) Color(0xFF34D399) else if (isOnline) Color(0xFF38BDF8) else Color(0xFF94A3B8),
                                         modifier = Modifier.size(12.dp)
                                     )
                                     Spacer(Modifier.width(4.dp))
                                     val distSuffix = box.estimatedDistanceMeters?.let { " · ~${it}m" }.orEmpty()
+                                    val labelText = if (isOnline) {
+                                        if (box.channel == TransportChannel.BLE) "BLE$distSuffix · ${box.host}" else "LAN$distSuffix · ${box.host}"
+                                    } else {
+                                        "${if (box.channel == TransportChannel.BLE) "BLE" else "LAN"} · ${box.name}"
+                                    }
                                     Text(
-                                        text = if (box.channel == TransportChannel.BLE) "BLE$distSuffix · ${box.host}" else "LAN$distSuffix · ${box.host}",
+                                        text = labelText,
                                         fontSize = adaptive.sp(11f),
                                         fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                                        color = if (selected) Color(0xFF34D399) else Color(0xFFCBD5E1)
+                                        color = if (selected) Color(0xFF34D399) else Color(0xFFCBD5E1),
+                                        maxLines = 1
                                     )
                                 }
                             }

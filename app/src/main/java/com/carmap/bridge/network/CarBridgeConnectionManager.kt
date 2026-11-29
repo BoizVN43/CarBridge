@@ -25,6 +25,7 @@ import com.carmap.bridge.data.BridgeRepository
 import com.carmap.bridge.data.PersistedOutboxItem
 import com.carmap.bridge.launcher.MapIntentLauncher
 import com.carmap.bridge.model.BridgeAction
+import com.carmap.bridge.model.ConnectionMode
 import com.carmap.bridge.model.DeviceRole
 import com.carmap.bridge.model.DiscoveredBox
 import com.carmap.bridge.model.LinkKind
@@ -117,6 +118,12 @@ object CarBridgeConnectionManager {
             proximityOnly2mProvider = { BridgeRepository.state.value.proximityOnly2m },
             onBoxFound = { box ->
                 val state = BridgeRepository.state.value
+                if (box.channel == TransportChannel.LAN && !box.isLocalDemo && !state.connectionMode.allowsLan) {
+                    return@PhoneDiscoveryAndClient
+                }
+                if (box.channel == TransportChannel.BLE && !state.connectionMode.allowsBle) {
+                    return@PhoneDiscoveryAndClient
+                }
                 val acceptedBox = if (state.proximityOnly2m && box.channel == TransportChannel.LAN && !box.isLocalDemo) {
                     // Gate LAN auto-discovery behind BLE ~2m proximity check
                     if (client?.hasRecentNearbyBleSighting() != true) {
@@ -155,9 +162,11 @@ object CarBridgeConnectionManager {
         activeConsumers += 1
         discoveryStartedAtMs = System.currentTimeMillis()
         val state = BridgeRepository.state.value
-        val bleEnabled = state.bleEnabled || state.proximityOnly2m
+        val bleEnabled = state.connectionMode.allowsBle && (state.bleEnabled || state.proximityOnly2m)
         client?.startDiscovery(enableBle = bleEnabled)
-        client?.sendActiveProbe(listOfNotNull(state.lastKnownLanHost))
+        if (state.connectionMode.allowsLan) {
+            client?.sendActiveProbe(listOfNotNull(state.lastKnownLanHost))
+        }
         scope.launch { fastReconnectSavedEndpoints(context.applicationContext) }
         startPruneLoop()
     }
@@ -172,12 +181,24 @@ object CarBridgeConnectionManager {
         }
     }
 
+    fun applyConnectionMode(context: Context, mode: ConnectionMode) {
+        init(context)
+        client?.refreshBleScan(mode.allowsBle)
+        if (mode.allowsLan) {
+            client?.sendActiveProbe(listOfNotNull(BridgeRepository.state.value.lastKnownLanHost))
+        }
+        scope.launch { fastReconnectSavedEndpoints(context.applicationContext) }
+    }
+
     fun refreshBle(enable: Boolean) {
-        client?.refreshBleScan(enable)
+        val allowsBle = BridgeRepository.state.value.connectionMode.allowsBle
+        client?.refreshBleScan(enable && allowsBle)
     }
 
     fun probeNow() {
-        client?.sendActiveProbe(listOfNotNull(BridgeRepository.state.value.lastKnownLanHost))
+        val state = BridgeRepository.state.value
+        if (!state.connectionMode.allowsLan) return
+        client?.sendActiveProbe(listOfNotNull(state.lastKnownLanHost))
     }
 
     suspend fun fastReconnectSavedEndpoints(context: Context): DiscoveredBox? {
@@ -190,7 +211,7 @@ object CarBridgeConnectionManager {
             ?: state.pairedBox?.takeIf { it.channel == TransportChannel.LAN && !it.isLocalDemo }?.host
         val lanPort = state.lastKnownLanPort
 
-        if (proximityAllowsLan && !lanHost.isNullOrBlank()) {
+        if (state.connectionMode.allowsLan && proximityAllowsLan && !lanHost.isNullOrBlank()) {
             val foundLan = c.probeDirectLanBox(lanHost, lanPort)
             if (foundLan != null) {
                 val enriched = if (state.proximityOnly2m) {
@@ -203,11 +224,13 @@ object CarBridgeConnectionManager {
             }
         }
 
-        c.sendActiveProbe(listOfNotNull(lanHost))
+        if (state.connectionMode.allowsLan) {
+            c.sendActiveProbe(listOfNotNull(lanHost))
+        }
 
         val bleAddr = state.lastKnownBleAddress
             ?: state.pairedBox?.bleAddress
-        if (!bleAddr.isNullOrBlank() && (state.bleEnabled || state.proximityOnly2m)) {
+        if (state.connectionMode.allowsBle && !bleAddr.isNullOrBlank() && (state.bleEnabled || state.proximityOnly2m)) {
             val bleBox = DiscoveredBox(
                 id = "ble-$bleAddr",
                 name = state.pairedBox?.name ?: "Android Box (BLE)",
@@ -221,7 +244,7 @@ object CarBridgeConnectionManager {
                 discoveredLanFromBle = lanIp
             }
             if (pingRes.isSuccess) {
-                if (!discoveredLanFromBle.isNullOrBlank()) {
+                if (!discoveredLanFromBle.isNullOrBlank() && state.connectionMode.allowsLan) {
                     BridgeRepository.rememberLanEndpoint(discoveredLanFromBle!!, BoxNetworkConstants.TCP_PORT)
                     val upgradedLan = c.probeDirectLanBox(discoveredLanFromBle!!, BoxNetworkConstants.TCP_PORT)
                     if (upgradedLan != null) {
@@ -360,6 +383,7 @@ object CarBridgeConnectionManager {
             primaryBox = box,
             discoveredBoxes = state.discoveredBoxes,
             preferBle = state.preferBleOverLan,
+            connectionMode = state.connectionMode,
             pin = state.pairingPin,
             senderName = Build.MODEL ?: "Phone",
             rawText = clean,
@@ -387,6 +411,7 @@ object CarBridgeConnectionManager {
             primaryBox = box,
             discoveredBoxes = state.discoveredBoxes,
             preferBle = state.preferBleOverLan,
+            connectionMode = state.connectionMode,
             pin = state.pairingPin,
             senderName = Build.MODEL ?: "Phone",
             rawText = "PULL",
@@ -415,9 +440,9 @@ object CarBridgeConnectionManager {
         init(context)
         val state = BridgeRepository.state.value
         val box = state.pairedBox ?: state.discoveredBoxes.firstOrNull() ?: run {
-            state.lastKnownLanHost?.let { host ->
+            (if (state.connectionMode.allowsLan) state.lastKnownLanHost else null)?.let { host ->
                 DiscoveredBox("saved-$host", state.boxName, host, state.lastKnownLanPort, TransportChannel.LAN, state.lastKnownBleAddress)
-            } ?: state.lastKnownBleAddress?.let { addr ->
+            } ?: (if (state.connectionMode.allowsBle) state.lastKnownBleAddress else null)?.let { addr ->
                 DiscoveredBox("ble-$addr", state.boxName, addr, 0, TransportChannel.BLE, addr)
             }
         } ?: return Result.failure(IllegalStateException("Chưa thấy Android Box"))
@@ -426,6 +451,7 @@ object CarBridgeConnectionManager {
             primaryBox = box,
             discoveredBoxes = state.discoveredBoxes,
             preferBle = state.preferBleOverLan,
+            connectionMode = state.connectionMode,
             pin = state.pairingPin,
             senderName = Build.MODEL ?: "Phone",
             rawText = cmd,
@@ -573,16 +599,18 @@ object CarBridgeConnectionManager {
         val state = BridgeRepository.state.value
         val box = primaryBox ?: state.pairedBox ?: state.discoveredBoxes.firstOrNull() ?: run {
             if (!state.proximityOnly2m) {
-                state.lastKnownLanHost?.let { host ->
+                (if (state.connectionMode.allowsLan) state.lastKnownLanHost else null)?.let { host ->
                     DiscoveredBox("saved-$host", state.boxName, host, state.lastKnownLanPort, TransportChannel.LAN, state.lastKnownBleAddress)
-                } ?: state.lastKnownBleAddress?.let { addr ->
+                } ?: (if (state.connectionMode.allowsBle) state.lastKnownBleAddress else null)?.let { addr ->
                     DiscoveredBox("ble-$addr", state.boxName, addr, 0, TransportChannel.BLE, addr)
                 }
             } else null
         }
 
         if (box == null) {
-            client?.sendActiveProbe(listOfNotNull(state.lastKnownLanHost))
+            if (state.connectionMode.allowsLan) {
+                client?.sendActiveProbe(listOfNotNull(state.lastKnownLanHost))
+            }
             return if (queueOnFailure) {
                 saveQueue(PendingSendItem(rawText, resolvedUrl, parsed, effectiveTarget, action))
                 Result.failure(IllegalStateException("Chưa thấy Box — đã xếp hàng Smart Queue, sẽ tự gửi ngay khi lên xe"))
@@ -596,15 +624,16 @@ object CarBridgeConnectionManager {
             primaryBox = box,
             discoveredBoxes = state.discoveredBoxes,
             preferBle = state.preferBleOverLan,
+            connectionMode = state.connectionMode,
             pin = state.pairingPin,
             senderName = Build.MODEL ?: "Phone",
             rawText = rawText,
             resolvedUrl = resolvedUrl,
             preferredTarget = effectiveTarget,
             action = action,
-            fallbackLanHost = if (state.proximityOnly2m) null else state.lastKnownLanHost,
+            fallbackLanHost = if (state.proximityOnly2m || !state.connectionMode.allowsLan) null else state.lastKnownLanHost,
             fallbackLanPort = state.lastKnownLanPort,
-            fallbackBleAddress = if (state.proximityOnly2m) null else state.lastKnownBleAddress,
+            fallbackBleAddress = if (state.proximityOnly2m || !state.connectionMode.allowsBle) null else state.lastKnownBleAddress,
             onWorkingBoxResolved = { working ->
                 resolvedBox = working
                 BridgeRepository.selectPairedBox(context, working)
@@ -637,7 +666,9 @@ object CarBridgeConnectionManager {
             if (queueOnFailure) {
                 saveQueue(PendingSendItem(rawText, resolvedUrl, parsed, effectiveTarget, action))
             }
-            client?.sendActiveProbe(listOfNotNull(state.lastKnownLanHost))
+            if (state.connectionMode.allowsLan) {
+                client?.sendActiveProbe(listOfNotNull(state.lastKnownLanHost))
+            }
         }
 
         return res
@@ -658,6 +689,7 @@ object CarBridgeConnectionManager {
                     primaryBox = box,
                     discoveredBoxes = state.discoveredBoxes,
                     preferBle = state.preferBleOverLan,
+                    connectionMode = state.connectionMode,
                     pin = state.pairingPin,
                     senderName = Build.MODEL ?: "Phone",
                     rawText = pending.rawText,

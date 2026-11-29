@@ -6,14 +6,13 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.os.PowerManager
 import android.widget.Toast
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -22,28 +21,41 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.BatteryChargingFull
 import androidx.compose.material.icons.rounded.Bluetooth
+import androidx.compose.material.icons.rounded.Bolt
+import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Layers
 import androidx.compose.material.icons.rounded.Map
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.QrCode2
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.SystemUpdate
+import androidx.compose.material.icons.rounded.Wifi
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -59,14 +71,20 @@ import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import com.carmap.bridge.data.BridgeRepository
 import com.carmap.bridge.data.BridgeUiState
+import com.carmap.bridge.model.ConnectionMode
 import com.carmap.bridge.model.DeviceRole
+import com.carmap.bridge.model.DiscoveredBox
 import com.carmap.bridge.model.MapProvider
 import com.carmap.bridge.model.ThemeMode
+import com.carmap.bridge.model.TransportChannel
 import com.carmap.bridge.network.BleStatus
+import com.carmap.bridge.network.CarBridgeConnectionManager
 import com.carmap.bridge.parser.MediaLinkHelper
 import com.carmap.bridge.ui.components.BoxQrPairingDialog
 import com.carmap.bridge.ui.components.CockpitPill
@@ -97,7 +115,7 @@ fun SettingsScreen(
     onCheckUpdate: () -> Unit,
     onToggleBoxService: (Boolean) -> Unit,
     onToggleAutoStartOnBoot: (Boolean) -> Unit,
-    onToggleBle: (Boolean) -> Unit,
+    onSelectConnectionMode: (ConnectionMode) -> Unit,
     onToggleProximity2m: (Boolean) -> Unit,
     onToggleAutoConnectOnCarBt: (Boolean) -> Unit,
     onReconnectNow: () -> Unit,
@@ -109,7 +127,6 @@ fun SettingsScreen(
     val context = LocalContext.current
     val accents = LocalCockpitAccents.current
     val adaptive = LocalAdaptiveMetrics.current
-    var manualIp by remember { mutableStateOf("") }
     val installedVersion = remember { AppUpdater.getInstalledVersion(context) }
     val isPhone = state.role == DeviceRole.PHONE_SENDER
 
@@ -127,6 +144,14 @@ fun SettingsScreen(
                 verticalArrangement = Arrangement.spacedBy(adaptive.sectionGap)
             ) {
                 SettingsHeader(installedVersion.versionName, state.role, adaptive, accents)
+                if (availableUpdate != null) {
+                    OtaUpdateCard(
+                        versionName = installedVersion.versionName,
+                        availableUpdate = availableUpdate,
+                        accents = accents,
+                        onCheckUpdate = onCheckUpdate
+                    )
+                }
                 Row(
                     modifier = Modifier
                         .weight(1f)
@@ -140,33 +165,38 @@ fun SettingsScreen(
                             .padding(bottom = adaptive.navBottomPadding),
                         verticalArrangement = Arrangement.spacedBy(adaptive.sectionGap)
                     ) {
-                        OtaUpdateCard(
-                            versionName = installedVersion.versionName,
-                            availableUpdate = availableUpdate,
-                            accents = accents,
-                            onCheckUpdate = onCheckUpdate
-                        )
                         if (isPhone) {
-                            PhoneConnectionSettingsCard(
+                            PhoneDevicesAndPairingCard(
                                 state = state,
-                                manualIp = manualIp,
                                 accents = accents,
                                 adaptive = adaptive,
-                                onManualIpChange = { manualIp = it },
-                                onPairManual = {
-                                    if (manualIp.isNotBlank()) {
-                                        BridgeRepository.addManualBox(context, manualIp, "Android Box ($manualIp)")
-                                        manualIp = ""
-                                    }
-                                },
-                                onToggleBle = onToggleBle,
-                                onToggleProximity2m = onToggleProximity2m,
-                                onToggleAutoConnectOnCarBt = onToggleAutoConnectOnCarBt,
                                 onReconnectNow = onReconnectNow
                             )
+                            PhoneConnectionModeCard(
+                                state = state,
+                                accents = accents,
+                                adaptive = adaptive,
+                                onSelectConnectionMode = onSelectConnectionMode,
+                                onToggleProximity2m = onToggleProximity2m,
+                                onToggleAutoConnectOnCarBt = onToggleAutoConnectOnCarBt
+                            )
                         } else {
-                            BoxIdentitySettingsCard(state, adaptive, onToggleBle)
-                            AppearanceCard(state, adaptive)
+                            BoxIdentityAndConnectionCard(
+                                state = state,
+                                accents = accents,
+                                adaptive = adaptive,
+                                onSelectConnectionMode = onSelectConnectionMode,
+                                onToggleBoxService = onToggleBoxService,
+                                onToggleAutoStartOnBoot = onToggleAutoStartOnBoot
+                            )
+                            AppearanceAndUpdateCard(
+                                state = state,
+                                versionName = installedVersion.versionName,
+                                availableUpdate = availableUpdate,
+                                accents = accents,
+                                adaptive = adaptive,
+                                onCheckUpdate = onCheckUpdate
+                            )
                         }
                     }
                     Column(
@@ -186,15 +216,26 @@ fun SettingsScreen(
                                 onRequestNotificationPermission = onRequestNotificationPermission,
                                 onRequestBatteryOptimization = onRequestBatteryOptimization
                             )
-                            AppearanceCard(state, adaptive)
+                            AppearanceAndUpdateCard(
+                                state = state,
+                                versionName = installedVersion.versionName,
+                                availableUpdate = availableUpdate,
+                                accents = accents,
+                                adaptive = adaptive,
+                                onCheckUpdate = onCheckUpdate
+                            )
                         } else {
-                            AutoLaunchSettingsCard(state, accents, adaptive, onToggleBoxService, onToggleAutoStartOnBoot)
+                            BoxMapsAndMediaCard(
+                                state = state,
+                                installedMaps = installedMaps,
+                                accents = accents,
+                                adaptive = adaptive
+                            )
                             RootSettingsCard(state, accents, adaptive)
-                            BoxPermissionsAndAppsCard(
+                            BoxPermissionsCard(
                                 canDrawOverlays = canDrawOverlays,
                                 hasNotificationPerm = hasNotificationPerm,
                                 isBatteryIgnored = isBatteryIgnored,
-                                installedMaps = installedMaps,
                                 bleStatus = bleStatus,
                                 accents = accents,
                                 onRequestOverlayPermission = onRequestOverlayPermission,
@@ -218,32 +259,33 @@ fun SettingsScreen(
                 verticalArrangement = Arrangement.spacedBy(adaptive.sectionGap)
             ) {
                 item { SettingsHeader(installedVersion.versionName, state.role, adaptive, accents) }
-                item {
-                    OtaUpdateCard(
-                        versionName = installedVersion.versionName,
-                        availableUpdate = availableUpdate,
-                        accents = accents,
-                        onCheckUpdate = onCheckUpdate
-                    )
+                if (availableUpdate != null) {
+                    item {
+                        OtaUpdateCard(
+                            versionName = installedVersion.versionName,
+                            availableUpdate = availableUpdate,
+                            accents = accents,
+                            onCheckUpdate = onCheckUpdate
+                        )
+                    }
                 }
                 if (isPhone) {
                     item {
-                        PhoneConnectionSettingsCard(
+                        PhoneDevicesAndPairingCard(
                             state = state,
-                            manualIp = manualIp,
                             accents = accents,
                             adaptive = adaptive,
-                            onManualIpChange = { manualIp = it },
-                            onPairManual = {
-                                if (manualIp.isNotBlank()) {
-                                    BridgeRepository.addManualBox(context, manualIp, "Android Box ($manualIp)")
-                                    manualIp = ""
-                                }
-                            },
-                            onToggleBle = onToggleBle,
-                            onToggleProximity2m = onToggleProximity2m,
-                            onToggleAutoConnectOnCarBt = onToggleAutoConnectOnCarBt,
                             onReconnectNow = onReconnectNow
+                        )
+                    }
+                    item {
+                        PhoneConnectionModeCard(
+                            state = state,
+                            accents = accents,
+                            adaptive = adaptive,
+                            onSelectConnectionMode = onSelectConnectionMode,
+                            onToggleProximity2m = onToggleProximity2m,
+                            onToggleAutoConnectOnCarBt = onToggleAutoConnectOnCarBt
                         )
                     }
                     item {
@@ -258,15 +300,30 @@ fun SettingsScreen(
                         )
                     }
                 } else {
-                    item { BoxIdentitySettingsCard(state, adaptive, onToggleBle) }
-                    item { AutoLaunchSettingsCard(state, accents, adaptive, onToggleBoxService, onToggleAutoStartOnBoot) }
+                    item {
+                        BoxIdentityAndConnectionCard(
+                            state = state,
+                            accents = accents,
+                            adaptive = adaptive,
+                            onSelectConnectionMode = onSelectConnectionMode,
+                            onToggleBoxService = onToggleBoxService,
+                            onToggleAutoStartOnBoot = onToggleAutoStartOnBoot
+                        )
+                    }
+                    item {
+                        BoxMapsAndMediaCard(
+                            state = state,
+                            installedMaps = installedMaps,
+                            accents = accents,
+                            adaptive = adaptive
+                        )
+                    }
                     item { RootSettingsCard(state, accents, adaptive) }
                     item {
-                        BoxPermissionsAndAppsCard(
+                        BoxPermissionsCard(
                             canDrawOverlays = canDrawOverlays,
                             hasNotificationPerm = hasNotificationPerm,
                             isBatteryIgnored = isBatteryIgnored,
-                            installedMaps = installedMaps,
                             bleStatus = bleStatus,
                             accents = accents,
                             onRequestOverlayPermission = onRequestOverlayPermission,
@@ -276,7 +333,16 @@ fun SettingsScreen(
                         )
                     }
                 }
-                item { AppearanceCard(state, adaptive) }
+                item {
+                    AppearanceAndUpdateCard(
+                        state = state,
+                        versionName = installedVersion.versionName,
+                        availableUpdate = availableUpdate,
+                        accents = accents,
+                        adaptive = adaptive,
+                        onCheckUpdate = onCheckUpdate
+                    )
+                }
             }
         }
     }
@@ -349,11 +415,88 @@ private fun OtaUpdateCard(
 }
 
 @Composable
-private fun AppearanceCard(
-    state: BridgeUiState,
-    adaptive: AdaptiveMetrics
+private fun ConnectionModeSelector(
+    selectedMode: ConnectionMode,
+    accents: CockpitAccents,
+    adaptive: AdaptiveMetrics,
+    onSelect: (ConnectionMode) -> Unit
 ) {
-    SettingsGroupCard(title = "GIAO DIỆN") {
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(38.dp),
+        shape = RoundedCornerShape(12.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(3.dp),
+            horizontalArrangement = Arrangement.spacedBy(3.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            ConnectionMode.entries.forEach { mode ->
+                val selected = selectedMode == mode
+                val activeBg = when {
+                    !selected -> Color.Transparent
+                    mode == ConnectionMode.BLE_ONLY -> accents.cyan
+                    else -> accents.emerald
+                }
+                val icon = when (mode) {
+                    ConnectionMode.AUTO -> Icons.Rounded.Bolt
+                    ConnectionMode.LAN_ONLY -> Icons.Rounded.Wifi
+                    ConnectionMode.BLE_ONLY -> Icons.Rounded.Bluetooth
+                }
+                Row(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
+                        .clip(RoundedCornerShape(9.dp))
+                        .background(activeBg)
+                        .clickable { onSelect(mode) },
+                    horizontalArrangement = Arrangement.Center,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = icon,
+                        contentDescription = null,
+                        tint = if (selected) Color(0xFF042116) else MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(13.dp)
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    Text(
+                        text = mode.shortLabel,
+                        style = TextStyle(
+                            fontSize = adaptive.sp(11.5f),
+                            lineHeight = adaptive.sp(13f),
+                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                            platformStyle = PlatformTextStyle(includeFontPadding = false)
+                        ),
+                        color = if (selected) Color(0xFF042116) else MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1
+                    )
+                }
+            }
+        }
+    }
+    Spacer(Modifier.height(5.dp))
+    Text(
+        text = selectedMode.subtitle,
+        fontSize = adaptive.sp(11f),
+        color = MaterialTheme.colorScheme.onSurfaceVariant
+    )
+}
+
+@Composable
+private fun AppearanceAndUpdateCard(
+    state: BridgeUiState,
+    versionName: String,
+    availableUpdate: RemoteReleaseInfo?,
+    accents: CockpitAccents,
+    adaptive: AdaptiveMetrics,
+    onCheckUpdate: () -> Unit
+) {
+    SettingsGroupCard(title = "GIAO DIỆN & CẬP NHẬT") {
         Surface(
             modifier = Modifier
                 .fillMaxWidth()
@@ -396,57 +539,267 @@ private fun AppearanceCard(
                 }
             }
         }
+        SettingsDivider()
+        SettingsActionRow(
+            icon = Icons.Rounded.SystemUpdate,
+            tint = if (availableUpdate != null) accents.emerald else accents.cyan,
+            bg = if (availableUpdate != null) accents.emeraldContainer else accents.cyanContainer,
+            title = if (availableUpdate != null) "Có bản mới v${availableUpdate.versionName}" else "Kiểm tra cập nhật OTA",
+            subtitle = if (availableUpdate != null) {
+                "Nhấn để tải và cài đè từ GitHub Releases"
+            } else {
+                "Phiên bản hiện tại: v$versionName · GitHub Releases"
+            },
+            trailingText = if (availableUpdate != null) "Cập nhật" else "Kiểm tra",
+            trailingHighlight = availableUpdate != null,
+            onClick = onCheckUpdate
+        )
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun PhoneConnectionSettingsCard(
+private fun AddRecentDeviceDialog(
+    accents: CockpitAccents,
+    onAdd: (name: String, endpoint: String, channel: TransportChannel) -> Unit,
+    onOpenQrScanner: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    var selectedChannel by remember { mutableStateOf(TransportChannel.LAN) }
+    var deviceName by remember { mutableStateOf("") }
+    var endpoint by remember { mutableStateOf("") }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        shape = RoundedCornerShape(22.dp),
+        containerColor = MaterialTheme.colorScheme.surface,
+        title = {
+            Text("Thêm thiết bị gần đây", fontWeight = FontWeight.ExtraBold)
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    listOf(
+                        TransportChannel.LAN to "Wi-Fi / LAN (IP)",
+                        TransportChannel.BLE to "Bluetooth LE (MAC)"
+                    ).forEach { (ch, label) ->
+                        val active = selectedChannel == ch
+                        CockpitPill(
+                            onClick = { selectedChannel = ch },
+                            shape = RoundedCornerShape(12.dp),
+                            color = if (active) {
+                                if (ch == TransportChannel.BLE) accents.cyanContainer else accents.emeraldContainer
+                            } else {
+                                MaterialTheme.colorScheme.surfaceVariant
+                            },
+                            border = if (active) {
+                                BorderStroke(1.dp, if (ch == TransportChannel.BLE) accents.cyan else accents.emerald)
+                            } else null,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text(
+                                text = label,
+                                fontSize = 12.sp,
+                                fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+                                color = if (active) {
+                                    if (ch == TransportChannel.BLE) accents.cyan else accents.emerald
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                                maxLines = 1,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 8.dp)
+                            )
+                        }
+                    }
+                }
+
+                OutlinedTextField(
+                    value = deviceName,
+                    onValueChange = { deviceName = it },
+                    label = { Text("Tên thiết bị (tùy chọn)") },
+                    placeholder = { Text("VD: Android Box Mazda CX-5") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(14.dp),
+                    colors = cockpitTextFieldColors(),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = endpoint,
+                    onValueChange = { endpoint = it },
+                    label = {
+                        Text(
+                            if (selectedChannel == TransportChannel.LAN) "Địa chỉ IP Box" else "Địa chỉ MAC Bluetooth LE"
+                        )
+                    },
+                    placeholder = {
+                        Text(
+                            if (selectedChannel == TransportChannel.LAN) "VD: 192.168.1.20" else "VD: AA:BB:CC:DD:EE:FF"
+                        )
+                    },
+                    singleLine = true,
+                    shape = RoundedCornerShape(14.dp),
+                    colors = cockpitTextFieldColors(),
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                OutlinedButton(
+                    onClick = {
+                        onDismiss()
+                        onOpenQrScanner()
+                    },
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(Icons.Rounded.QrCode2, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Hoặc quét mã QR trên màn hình Box", fontWeight = FontWeight.SemiBold)
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    if (endpoint.isNotBlank()) {
+                        onAdd(deviceName.trim(), endpoint.trim(), selectedChannel)
+                        onDismiss()
+                    }
+                },
+                enabled = endpoint.isNotBlank(),
+                shape = RoundedCornerShape(999.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = accents.emerald,
+                    contentColor = Color(0xFF042116)
+                )
+            ) {
+                Text("Thêm & Chọn", fontWeight = FontWeight.Bold)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Huỷ")
+            }
+        }
+    )
+}
+
+@Composable
+private fun PhoneDevicesAndPairingCard(
     state: BridgeUiState,
-    manualIp: String,
     accents: CockpitAccents,
     adaptive: AdaptiveMetrics,
-    onManualIpChange: (String) -> Unit,
-    onPairManual: () -> Unit,
-    onToggleBle: (Boolean) -> Unit,
-    onToggleProximity2m: (Boolean) -> Unit,
-    onToggleAutoConnectOnCarBt: (Boolean) -> Unit,
     onReconnectNow: () -> Unit
 ) {
     val context = LocalContext.current
-    SettingsGroupCard(title = "KẾT NỐI ANDROID BOX") {
-        Text(
-            text = "Box tìm thấy gần đây (LAN / BLE)",
-            fontSize = adaptive.sp(11.5f),
-            fontWeight = FontWeight.SemiBold,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
+    var showAddDialog by remember { mutableStateOf(false) }
+    var showCameraScanner by remember { mutableStateOf(false) }
+    var showQrInput by remember { mutableStateOf(false) }
+
+    if (showAddDialog) {
+        AddRecentDeviceDialog(
+            accents = accents,
+            onAdd = { name, endpoint, channel ->
+                BridgeRepository.addRecentBox(context, name, endpoint, channel)
+                if ((channel == TransportChannel.LAN && !state.connectionMode.allowsLan) ||
+                    (channel == TransportChannel.BLE && !state.connectionMode.allowsBle)
+                ) {
+                    BridgeRepository.setConnectionMode(ConnectionMode.AUTO)
+                    CarBridgeConnectionManager.applyConnectionMode(context, ConnectionMode.AUTO)
+                } else {
+                    CarBridgeConnectionManager.applyConnectionMode(context, state.connectionMode)
+                }
+            },
+            onOpenQrScanner = { showCameraScanner = true },
+            onDismiss = { showAddDialog = false }
         )
-        Spacer(Modifier.height(5.dp))
-        if (state.discoveredBoxes.isEmpty()) {
+    }
+
+    if (showCameraScanner) {
+        QrCameraScannerDialog(
+            onScanned = { parsed ->
+                if (parsed.pin.isNotBlank()) {
+                    BridgeRepository.updateSettings(pin = parsed.pin)
+                }
+                BridgeRepository.upsertDiscoveredBox(parsed.box)
+                BridgeRepository.selectPairedBox(context, parsed.box)
+            },
+            onFallbackManual = { showQrInput = true },
+            onDismiss = { showCameraScanner = false }
+        )
+    }
+
+    if (showQrInput) {
+        PhoneQrPairInputDialog(
+            onParsed = { parsed ->
+                if (parsed.pin.isNotBlank()) {
+                    BridgeRepository.updateSettings(pin = parsed.pin)
+                }
+                BridgeRepository.upsertDiscoveredBox(parsed.box)
+                BridgeRepository.selectPairedBox(context, parsed.box)
+            },
+            onDismiss = { showQrInput = false }
+        )
+    }
+
+    val onlineMap = state.discoveredBoxes
+        .filterNot { it.isLocalDemo }
+        .associateBy { "${it.channel.name}:${it.host}:${it.port}" }
+    val allDevices = (state.recentBoxes + state.discoveredBoxes.filterNot { it.isLocalDemo })
+        .distinctBy { "${it.channel.name}:${it.host}:${it.port}" }
+
+    SettingsGroupCard(title = "THIẾT BỊ & GHÉP NỐI") {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
             Text(
-                text = "Chưa tìm thấy Box nào. Hãy mở CarBridge trên Android Box.",
-                fontSize = adaptive.sp(11.5f),
-                color = MaterialTheme.colorScheme.onSurfaceVariant
+                text = "Thiết bị gần đây (${allDevices.size})",
+                fontSize = adaptive.sp(12f),
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.onSurface
             )
-        } else {
-            FlowRow(
+            Row(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp)
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                state.discoveredBoxes.forEach { box ->
-                    val selected = state.pairedBox?.host == box.host && state.pairedBox.channel == box.channel
+                if (state.recentBoxes.size >= 2) {
                     CockpitPill(
-                        onClick = { BridgeRepository.selectPairedBox(context, box) },
+                        onClick = { BridgeRepository.clearAllRecentBoxes(context) },
                         shape = RoundedCornerShape(999.dp),
-                        color = if (selected) accents.emeraldContainer else MaterialTheme.colorScheme.surfaceVariant
+                        color = MaterialTheme.colorScheme.surfaceVariant
                     ) {
-                        val distTag = box.estimatedDistanceMeters?.let { " · ~${it}m" }.orEmpty()
                         Text(
-                            text = "${box.name} (${box.host})$distTag",
-                            fontSize = adaptive.sp(11.5f),
-                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                            color = if (selected) accents.emerald else MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                            text = "Xoá hết",
+                            fontSize = adaptive.sp(11f),
+                            fontWeight = FontWeight.SemiBold,
+                            color = accents.coral,
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
+                        )
+                    }
+                }
+                CockpitPill(
+                    onClick = { showAddDialog = true },
+                    shape = RoundedCornerShape(999.dp),
+                    color = accents.emeraldContainer
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            Icons.Rounded.Add,
+                            contentDescription = null,
+                            tint = accents.emerald,
+                            modifier = Modifier.size(13.dp)
+                        )
+                        Spacer(Modifier.width(3.dp))
+                        Text(
+                            text = "Thêm",
+                            fontSize = adaptive.sp(11f),
+                            fontWeight = FontWeight.Bold,
+                            color = accents.emerald
                         )
                     }
                 }
@@ -454,96 +807,187 @@ private fun PhoneConnectionSettingsCard(
         }
 
         Spacer(Modifier.height(8.dp))
-        Row(
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            OutlinedTextField(
-                value = manualIp,
-                onValueChange = onManualIpChange,
-                placeholder = { Text("IP Box (VD: 192.168.1.20)") },
-                singleLine = true,
-                shape = RoundedCornerShape(14.dp),
-                colors = cockpitTextFieldColors(),
-                modifier = Modifier.weight(1f)
+        if (allDevices.isEmpty()) {
+            Text(
+                text = "Chưa có thiết bị nào. Nhấn \"+ Thêm\", quét QR hoặc mở CarBridge trên Android Box.",
+                fontSize = adaptive.sp(11.5f),
+                color = MaterialTheme.colorScheme.onSurfaceVariant
             )
-            Button(
-                onClick = onPairManual,
-                enabled = manualIp.isNotBlank(),
-                modifier = Modifier.height(52.dp),
-                shape = RoundedCornerShape(14.dp),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = Color(0xFF10B981),
-                    contentColor = Color.White
-                )
-            ) {
-                Text("Ghép", fontWeight = FontWeight.Bold)
+        } else {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                allDevices.forEach { box ->
+                    val key = "${box.channel.name}:${box.host}:${box.port}"
+                    val liveBox = onlineMap[key]
+                    val isOnline = liveBox != null
+                    val selected = state.pairedBox?.host == box.host && state.pairedBox.channel == box.channel
+                    val effectiveBox = liveBox ?: box
+                    val channelTint = if (box.channel == TransportChannel.BLE) accents.cyan else accents.emerald
+
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = if (selected) accents.emeraldContainer.copy(alpha = 0.55f) else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f),
+                        border = if (selected) BorderStroke(1.dp, accents.emerald) else null,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .clickable {
+                                BridgeRepository.selectPairedBox(context, effectiveBox)
+                                if ((effectiveBox.channel == TransportChannel.LAN && !state.connectionMode.allowsLan) ||
+                                    (effectiveBox.channel == TransportChannel.BLE && !state.connectionMode.allowsBle)
+                                ) {
+                                    BridgeRepository.setConnectionMode(ConnectionMode.AUTO)
+                                    CarBridgeConnectionManager.applyConnectionMode(context, ConnectionMode.AUTO)
+                                } else {
+                                    CarBridgeConnectionManager.applyConnectionMode(context, state.connectionMode)
+                                }
+                            }
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(start = 10.dp, end = 4.dp, top = 7.dp, bottom = 7.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(30.dp)
+                                    .clip(RoundedCornerShape(9.dp))
+                                    .background(channelTint.copy(alpha = 0.16f)),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = if (box.channel == TransportChannel.BLE) Icons.Rounded.Bluetooth else Icons.Rounded.Wifi,
+                                    contentDescription = null,
+                                    tint = channelTint,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                            Spacer(Modifier.width(9.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(6.dp)
+                                            .clip(CircleShape)
+                                            .background(if (isOnline) accents.emerald else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f))
+                                    )
+                                    Text(
+                                        text = box.name,
+                                        fontSize = adaptive.sp(12.5f),
+                                        fontWeight = FontWeight.Bold,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f, fill = false)
+                                    )
+                                    if (selected) {
+                                        Surface(
+                                            shape = RoundedCornerShape(999.dp),
+                                            color = accents.emeraldContainer
+                                        ) {
+                                            Text(
+                                                text = "Đang chọn",
+                                                fontSize = adaptive.sp(9.5f),
+                                                fontWeight = FontWeight.Bold,
+                                                color = accents.emerald,
+                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                                val distTag = liveBox?.estimatedDistanceMeters?.let { " · ~${it}m" }.orEmpty()
+                                val statusTag = if (isOnline) "Trực tuyến" else "Đã lưu"
+                                Text(
+                                    text = "${box.channel.label} · ${box.host}$distTag · $statusTag",
+                                    fontSize = adaptive.sp(10.5f),
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            IconButton(
+                                onClick = { BridgeRepository.removeRecentBox(context, box) },
+                                modifier = Modifier.size(32.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.DeleteOutline,
+                                    contentDescription = "Xoá thiết bị",
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(17.dp)
+                                )
+                            }
+                        }
+                    }
+                }
             }
         }
 
         SettingsDivider()
-        var showCameraScanner by remember { mutableStateOf(false) }
-        var showQrInput by remember { mutableStateOf(false) }
-        if (showCameraScanner) {
-            QrCameraScannerDialog(
-                onScanned = { parsed ->
-                    if (parsed.pin.isNotBlank()) {
-                        BridgeRepository.updateSettings(pin = parsed.pin)
-                    }
-                    BridgeRepository.upsertDiscoveredBox(parsed.box)
-                    BridgeRepository.selectPairedBox(context, parsed.box)
-                },
-                onFallbackManual = { showQrInput = true },
-                onDismiss = { showCameraScanner = false }
-            )
-        }
-        if (showQrInput) {
-            PhoneQrPairInputDialog(
-                onParsed = { parsed ->
-                    if (parsed.pin.isNotBlank()) {
-                        BridgeRepository.updateSettings(pin = parsed.pin)
-                    }
-                    BridgeRepository.upsertDiscoveredBox(parsed.box)
-                    BridgeRepository.selectPairedBox(context, parsed.box)
-                },
-                onDismiss = { showQrInput = false }
-            )
-        }
         SettingsActionRow(
             icon = Icons.Rounded.QrCode2,
             tint = accents.emerald,
             bg = accents.emeraldContainer,
-            title = "Quét mã QR ghép Box bằng Camera",
-            subtitle = "Đưa camera vào mã QR trên màn hình Android Box để ghép ngay",
+            title = "Quét mã QR ghép Box",
+            subtitle = "Quét mã trên màn hình Box để ghép IP & PIN ngay",
             trailingText = "Quét QR",
             trailingHighlight = true,
             onClick = { showCameraScanner = true }
         )
 
+        val rememberedChannels = listOfNotNull(
+            state.lastKnownLanHost?.let { "LAN: $it" },
+            state.lastKnownBleAddress?.let { "BLE: $it" }
+        ).joinToString(" · ").ifBlank { "Chưa lưu kênh LAN / BLE" }
         SettingsDivider()
-        SettingsToggleRow(
-            title = "Kết nối Bluetooth LE (BLE)",
-            subtitle = "Dùng khi 2 máy dùng SIM 4G riêng không chung Wi-Fi",
-            checked = state.bleEnabled,
-            adaptive = adaptive,
-            onCheckedChange = onToggleBle
+        SettingsActionRow(
+            icon = Icons.Rounded.Refresh,
+            tint = if (state.lastKnownLanHost != null || state.lastKnownBleAddress != null) accents.cyan else accents.amber,
+            bg = if (state.lastKnownLanHost != null || state.lastKnownBleAddress != null) accents.cyanContainer else accents.amberContainer,
+            title = "Kết nối lại kênh đã nhớ",
+            subtitle = rememberedChannels,
+            trailingText = "Kết nối lại",
+            trailingHighlight = false,
+            onClick = onReconnectNow
         )
-        SettingsDivider()
-        SettingsToggleRow(
-            title = "Ưu tiên BLE thay vì LAN",
-            subtitle = "Gửi qua Bluetooth trước thay vì Wi-Fi",
-            checked = state.preferBleOverLan,
-            adaptive = adaptive,
-            onCheckedChange = { BridgeRepository.setPreferBleOverLan(it) }
+    }
+}
+
+@Composable
+private fun PhoneConnectionModeCard(
+    state: BridgeUiState,
+    accents: CockpitAccents,
+    adaptive: AdaptiveMetrics,
+    onSelectConnectionMode: (ConnectionMode) -> Unit,
+    onToggleProximity2m: (Boolean) -> Unit,
+    onToggleAutoConnectOnCarBt: (Boolean) -> Unit
+) {
+    SettingsGroupCard(title = "PHƯƠNG THỨC KẾT NỐI") {
+        Text(
+            text = "Kênh truyền ưu tiên",
+            fontSize = adaptive.sp(11.5f),
+            fontWeight = FontWeight.SemiBold,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
         )
-        SettingsDivider()
-        SettingsToggleRow(
-            title = "Chỉ quét & kết nối gần (~2m)",
-            subtitle = "Chỉ nhận Box trong cabin xe qua cường độ sóng BLE (tránh bắt nhầm xe đậu cạnh)",
-            checked = state.proximityOnly2m,
+        Spacer(Modifier.height(6.dp))
+        ConnectionModeSelector(
+            selectedMode = state.connectionMode,
+            accents = accents,
             adaptive = adaptive,
-            onCheckedChange = onToggleProximity2m
+            onSelect = onSelectConnectionMode
         )
+
+        if (state.connectionMode.allowsBle) {
+            SettingsDivider()
+            SettingsToggleRow(
+                title = "Chỉ quét & kết nối gần (~2m)",
+                subtitle = "Chỉ nhận Box trong cabin xe qua sóng BLE (tránh bắt nhầm xe bên cạnh)",
+                checked = state.proximityOnly2m,
+                adaptive = adaptive,
+                onCheckedChange = onToggleProximity2m
+            )
+        }
+
         SettingsDivider()
         SettingsToggleRow(
             title = "Tự kết nối nền khi lên xe",
@@ -552,21 +996,6 @@ private fun PhoneConnectionSettingsCard(
             checked = state.autoConnectOnCarBt,
             adaptive = adaptive,
             onCheckedChange = onToggleAutoConnectOnCarBt
-        )
-        val rememberedChannels = listOfNotNull(
-            state.lastKnownLanHost?.let { "LAN: $it" },
-            state.lastKnownBleAddress?.let { "BLE: $it" }
-        ).joinToString(" · ").ifBlank { "Chưa lưu kênh LAN / BLE" }
-        SettingsDivider()
-        SettingsActionRow(
-            icon = Icons.Rounded.QrCode2,
-            tint = if (state.lastKnownLanHost != null || state.lastKnownBleAddress != null) accents.emerald else accents.amber,
-            bg = if (state.lastKnownLanHost != null || state.lastKnownBleAddress != null) accents.emeraldContainer else accents.amberContainer,
-            title = "Kênh đã nhớ (Kết nối kép LAN + BLE)",
-            subtitle = rememberedChannels,
-            trailingText = "Kết nối lại",
-            trailingHighlight = true,
-            onClick = onReconnectNow
         )
     }
 }
@@ -581,7 +1010,7 @@ private fun PhonePermissionsCard(
     onRequestNotificationPermission: () -> Unit,
     onRequestBatteryOptimization: () -> Unit
 ) {
-    SettingsGroupCard(title = "QUYỀN KẾT NỐI & THÔNG BÁO") {
+    SettingsGroupCard(title = "QUYỀN & CHẠY NỀN") {
         SettingsActionRow(
             icon = Icons.Rounded.Bluetooth,
             tint = if (bleStatus.permissionsGranted && bleStatus.hardwareSupported) accents.emerald else accents.amber,
@@ -625,12 +1054,15 @@ private fun PhonePermissionsCard(
 }
 
 @Composable
-private fun BoxIdentitySettingsCard(
+private fun BoxIdentityAndConnectionCard(
     state: BridgeUiState,
+    accents: CockpitAccents,
     adaptive: AdaptiveMetrics,
-    onToggleBle: (Boolean) -> Unit
+    onSelectConnectionMode: (ConnectionMode) -> Unit,
+    onToggleBoxService: (Boolean) -> Unit,
+    onToggleAutoStartOnBoot: (Boolean) -> Unit
 ) {
-    SettingsGroupCard(title = "CẤU HÌNH ANDROID BOX") {
+    SettingsGroupCard(title = "DANH TÍNH & KẾT NỐI") {
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -656,7 +1088,6 @@ private fun BoxIdentitySettingsCard(
         }
         SettingsDivider()
         var showBoxQr by remember { mutableStateOf(false) }
-        val accents = LocalCockpitAccents.current
         if (showBoxQr) {
             BoxQrPairingDialog(
                 boxName = state.boxName,
@@ -675,45 +1106,50 @@ private fun BoxIdentitySettingsCard(
             onClick = { showBoxQr = true }
         )
         SettingsDivider()
-        SettingsToggleRow(
-            title = "Phát sóng Bluetooth LE (BLE)",
-            subtitle = "Cho phép điện thoại gửi link khi không chung Wi-Fi",
-            checked = state.bleEnabled,
-            adaptive = adaptive,
-            onCheckedChange = onToggleBle
+        Text(
+            text = "Kênh nhận trên Box",
+            fontSize = adaptive.sp(11.5f),
+            fontWeight = FontWeight.SemiBold,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
         )
-    }
-}
-
-@Composable
-private fun AutoLaunchSettingsCard(
-    state: BridgeUiState,
-    accents: CockpitAccents,
-    adaptive: AdaptiveMetrics,
-    onToggleBoxService: (Boolean) -> Unit,
-    onToggleAutoStartOnBoot: (Boolean) -> Unit
-) {
-    val context = LocalContext.current
-    val detectedYtMusic = remember { MediaLinkHelper.resolveBestYouTubeMusicApp(context) }
-
-    SettingsGroupCard(title = "TỰ KHỞI ĐỘNG & MỞ BẢN ĐỒ") {
-        SettingsToggleRow(
-            title = "Tự khởi động ngầm khi Box bật nguồn",
-            subtitle = state.lastBootStartNote?.let { "Tự bật gần nhất: $it · DirectBoot + ACC + NetWake + chống xóa Recents" }
-                ?: "DirectBoot + ACC + Network Watchdog + tự phục hồi khi xóa Recents",
-            checked = state.autoStartOnBoot,
+        Spacer(Modifier.height(6.dp))
+        ConnectionModeSelector(
+            selectedMode = state.connectionMode,
+            accents = accents,
             adaptive = adaptive,
-            onCheckedChange = onToggleAutoStartOnBoot
+            onSelect = onSelectConnectionMode
         )
         SettingsDivider()
         SettingsToggleRow(
             title = "Dịch vụ lắng nghe trên Box",
-            subtitle = "Chờ link gửi tới từ điện thoại",
+            subtitle = "Chờ link & tệp gửi tới từ điện thoại",
             checked = state.boxServiceRunning,
             adaptive = adaptive,
             onCheckedChange = onToggleBoxService
         )
         SettingsDivider()
+        SettingsToggleRow(
+            title = "Tự khởi động ngầm khi Box bật nguồn",
+            subtitle = state.lastBootStartNote?.let { "Tự bật gần nhất: $it · DirectBoot + ACC + NetWake" }
+                ?: "DirectBoot + ACC + Network Watchdog + tự phục hồi khi xóa Recents",
+            checked = state.autoStartOnBoot,
+            adaptive = adaptive,
+            onCheckedChange = onToggleAutoStartOnBoot
+        )
+    }
+}
+
+@Composable
+private fun BoxMapsAndMediaCard(
+    state: BridgeUiState,
+    installedMaps: Map<MapProvider, Boolean>,
+    accents: CockpitAccents,
+    adaptive: AdaptiveMetrics
+) {
+    val context = LocalContext.current
+    val detectedYtMusic = remember { MediaLinkHelper.resolveBestYouTubeMusicApp(context) }
+
+    SettingsGroupCard(title = "BẢN ĐỒ & GIẢI TRÍ") {
         SettingsToggleRow(
             title = "Tự động mở bản đồ khi nhận link",
             subtitle = "Gửi là màn hình xe tự nhảy vào dẫn đường ngay",
@@ -722,17 +1158,6 @@ private fun AutoLaunchSettingsCard(
             onCheckedChange = { BridgeRepository.updateSettings(autoOpen = it) }
         )
         SettingsDivider()
-        SettingsToggleRow(
-            title = "Chuyển link YouTube sang YT Music",
-            subtitle = detectedYtMusic?.let {
-                "Đang dùng: ${it.displayName} • Mở link YouTube / YT Music trực tiếp vào app"
-            } ?: "Tự chuyển link YouTube / YT Music sang app YT Music (Morphe / ReVanced / gốc) trên Box",
-            checked = state.preferYouTubeMusicOnBox,
-            adaptive = adaptive,
-            onCheckedChange = { BridgeRepository.updateSettings(preferYouTubeMusicOnBox = it) }
-        )
-        SettingsDivider()
-
         Text(
             text = "App bản đồ ưu tiên mặc định trên Box",
             fontSize = adaptive.sp(11.5f),
@@ -763,15 +1188,37 @@ private fun AutoLaunchSettingsCard(
                 }
             }
         }
+        SettingsDivider()
+        SettingsToggleRow(
+            title = "Chuyển link YouTube sang YT Music",
+            subtitle = detectedYtMusic?.let {
+                "Đang dùng: ${it.displayName} • Mở link YouTube / YT Music trực tiếp vào app"
+            } ?: "Tự chuyển link YouTube / YT Music sang app YT Music (Morphe / ReVanced / gốc) trên Box",
+            checked = state.preferYouTubeMusicOnBox,
+            adaptive = adaptive,
+            onCheckedChange = { BridgeRepository.updateSettings(preferYouTubeMusicOnBox = it) }
+        )
+        SettingsDivider()
+        SettingsActionRow(
+            icon = Icons.Rounded.Map,
+            tint = accents.cyan,
+            bg = accents.cyanContainer,
+            title = "Ứng dụng bản đồ trên Box",
+            subtitle = installedMaps.entries.joinToString(" · ") { (k, v) ->
+                "${k.displayName}: ${if (v) "Có" else "Chưa cài"}"
+            },
+            trailingText = "${installedMaps.count { it.value }}/3 app",
+            trailingHighlight = installedMaps.any { it.value },
+            onClick = null
+        )
     }
 }
 
 @Composable
-private fun BoxPermissionsAndAppsCard(
+private fun BoxPermissionsCard(
     canDrawOverlays: Boolean,
     hasNotificationPerm: Boolean,
     isBatteryIgnored: Boolean,
-    installedMaps: Map<MapProvider, Boolean>,
     bleStatus: BleStatus,
     accents: CockpitAccents,
     onRequestOverlayPermission: () -> Unit,
@@ -779,7 +1226,7 @@ private fun BoxPermissionsAndAppsCard(
     onRequestBatteryOptimization: () -> Unit,
     onRequestBlePermissions: () -> Unit
 ) {
-    SettingsGroupCard(title = "QUYỀN HỆ THỐNG & ỨNG DỤNG") {
+    SettingsGroupCard(title = "QUYỀN HỆ THỐNG") {
         SettingsActionRow(
             icon = Icons.Rounded.Layers,
             tint = if (canDrawOverlays) accents.emerald else accents.amber,
@@ -826,19 +1273,6 @@ private fun BoxPermissionsAndAppsCard(
                 onClick = onRequestNotificationPermission
             )
         }
-        SettingsDivider()
-        SettingsActionRow(
-            icon = Icons.Rounded.Map,
-            tint = accents.cyan,
-            bg = accents.cyanContainer,
-            title = "Ứng dụng bản đồ trên Box",
-            subtitle = installedMaps.entries.joinToString(" · ") { (k, v) ->
-                "${k.displayName}: ${if (v) "Có" else "Chưa cài"}"
-            },
-            trailingText = "${installedMaps.count { it.value }}/3 app",
-            trailingHighlight = installedMaps.any { it.value },
-            onClick = null
-        )
         SettingsDivider()
         SettingsActionRow(
             icon = Icons.Rounded.Bluetooth,

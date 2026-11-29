@@ -6,6 +6,7 @@ import android.net.nsd.NsdServiceInfo
 import android.net.wifi.WifiManager
 import android.util.Log
 import com.carmap.bridge.model.BridgeAction
+import com.carmap.bridge.model.ConnectionMode
 import com.carmap.bridge.model.DiscoveredBox
 import com.carmap.bridge.model.MapProvider
 import com.carmap.bridge.model.TransportChannel
@@ -797,6 +798,7 @@ class PhoneDiscoveryAndClient(
         primaryBox: DiscoveredBox,
         discoveredBoxes: List<DiscoveredBox>,
         preferBle: Boolean,
+        connectionMode: ConnectionMode = ConnectionMode.AUTO,
         pin: String,
         senderName: String,
         rawText: String,
@@ -839,14 +841,32 @@ class PhoneDiscoveryAndClient(
                 }
         }
 
-        val orderedCandidates = buildList {
-            if (preferBle && bleCandidate?.bleAddress != null) add(bleCandidate)
+        val rawCandidates = buildList {
+            if ((preferBle || connectionMode == ConnectionMode.BLE_ONLY) && bleCandidate?.bleAddress != null) {
+                add(bleCandidate)
+            }
             add(primaryBox)
             if (matchingLanById != null) add(matchingLanById)
             if (anyLan != null && anyLan !in this) add(anyLan)
             if (rememberedLan != null) add(rememberedLan)
             if (bleCandidate != null && bleCandidate !in this) add(bleCandidate)
         }.distinctBy { "${it.channel}:${it.host}:${it.port}" }
+
+        val orderedCandidates = when (connectionMode) {
+            ConnectionMode.LAN_ONLY -> rawCandidates.filter { it.channel == TransportChannel.LAN }
+            ConnectionMode.BLE_ONLY -> rawCandidates.filter {
+                it.channel == TransportChannel.BLE && !it.bleAddress.isNullOrBlank()
+            }
+            ConnectionMode.AUTO -> rawCandidates
+        }
+        if (orderedCandidates.isEmpty()) {
+            val missingMsg = when (connectionMode) {
+                ConnectionMode.LAN_ONLY -> "Đang chọn chế độ Chỉ Wi-Fi / LAN nhưng chưa có địa chỉ LAN của Box"
+                ConnectionMode.BLE_ONLY -> "Đang chọn chế độ Chỉ Bluetooth LE nhưng chưa thấy thiết bị BLE của Box"
+                ConnectionMode.AUTO -> "Không thể kết nối tới Box"
+            }
+            return Result.failure(IllegalStateException(missingMsg))
+        }
 
         var lastError: Throwable? = null
         for (candidate in orderedCandidates) {

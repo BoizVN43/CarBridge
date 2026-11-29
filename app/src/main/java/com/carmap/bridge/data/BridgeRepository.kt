@@ -8,6 +8,7 @@ import androidx.core.graphics.drawable.IconCompat
 import androidx.compose.runtime.Immutable
 import com.carmap.bridge.R
 import com.carmap.bridge.ShareReceiverActivity
+import com.carmap.bridge.model.ConnectionMode
 import com.carmap.bridge.model.DeviceRole
 import com.carmap.bridge.model.DiscoveredBox
 import com.carmap.bridge.model.MapProvider
@@ -43,6 +44,7 @@ data class BridgeUiState(
     val boxName: String = "Android Box Mazda CX-5",
     val pairingPin: String = "2689",
     val boxServiceRunning: Boolean = false,
+    val connectionMode: ConnectionMode = ConnectionMode.AUTO,
     val bleEnabled: Boolean = true,
     val bleAdvertising: Boolean = false,
     val bleScanning: Boolean = false,
@@ -64,6 +66,7 @@ data class BridgeUiState(
     val boxPreferredTarget: MapProvider = MapProvider.AUTO,
     val discoveredBoxes: List<DiscoveredBox> = emptyList(),
     val pairedBox: DiscoveredBox? = null,
+    val recentBoxes: List<DiscoveredBox> = emptyList(),
     val history: List<SharedTransferRecord> = emptyList(),
     val savedPlaces: List<SavedPlace> = emptyList(),
     val clipboardHistory: List<String> = emptyList(),
@@ -123,7 +126,8 @@ object BridgeRepository {
                         bleScanning = cur.bleScanning,
                         rootDetected = cur.rootDetected,
                         discoveredBoxes = if (cur.discoveredBoxes.isNotEmpty()) cur.discoveredBoxes else dpCore.discoveredBoxes,
-                        pairedBox = dpCore.pairedBox ?: cur.pairedBox
+                        pairedBox = dpCore.pairedBox ?: cur.pairedBox,
+                        recentBoxes = if (dpCore.recentBoxes.isNotEmpty()) dpCore.recentBoxes else cur.recentBoxes
                     )
                 }
                 dpBootstrapped = true
@@ -145,7 +149,8 @@ object BridgeRepository {
                 bleScanning = cur.bleScanning,
                 rootDetected = cur.rootDetected,
                 discoveredBoxes = if (cur.discoveredBoxes.isNotEmpty()) cur.discoveredBoxes else core.discoveredBoxes,
-                pairedBox = core.pairedBox ?: cur.pairedBox
+                pairedBox = core.pairedBox ?: cur.pairedBox,
+                recentBoxes = if (core.recentBoxes.isNotEmpty()) core.recentBoxes else cur.recentBoxes
             )
         }
         core.pairedBox?.let { pushDirectShareShortcut(app, it) }
@@ -319,10 +324,17 @@ object BridgeRepository {
             }
             val updated = (filtered + normalizedBox).sortedByDescending { it.isLocalDemo }
             val updatedPaired = when {
-                current.pairedBox == null -> normalizedBox
+                current.pairedBox == null -> {
+                    when (current.connectionMode) {
+                        ConnectionMode.LAN_ONLY -> if (normalizedBox.channel == TransportChannel.LAN) normalizedBox else null
+                        ConnectionMode.BLE_ONLY -> if (normalizedBox.channel == TransportChannel.BLE) normalizedBox else null
+                        ConnectionMode.AUTO -> normalizedBox
+                    }
+                }
                 current.pairedBox.id == normalizedBox.id && current.pairedBox.channel == normalizedBox.channel -> normalizedBox
-                // Auto-upgrade from BLE (or manual) to live LAN when both are present unless preferBleOverLan is on
-                !current.preferBleOverLan &&
+                // Auto-upgrade from BLE (or manual) to live LAN only when mode allows LAN and user hasn't forced BLE
+                current.connectionMode == ConnectionMode.AUTO &&
+                    !current.preferBleOverLan &&
                     current.pairedBox.channel == TransportChannel.BLE &&
                     normalizedBox.channel == TransportChannel.LAN &&
                     !normalizedBox.isLocalDemo -> normalizedBox
@@ -340,14 +352,22 @@ object BridgeRepository {
                 normalizedBox.bleAddress
             } else current.lastKnownBleAddress
 
+            val nextRecent = if (updatedPaired != null && !updatedPaired.isLocalDemo && updatedPaired != current.pairedBox) {
+                mergeIntoRecentBoxes(current.recentBoxes, updatedPaired)
+            } else {
+                current.recentBoxes
+            }
+
             endpointsChanged = nextLanHost != current.lastKnownLanHost ||
                 nextLanPort != current.lastKnownLanPort ||
                 nextBleAddr != current.lastKnownBleAddress ||
-                (updatedPaired != current.pairedBox && !normalizedBox.isLocalDemo)
+                (updatedPaired != current.pairedBox && !normalizedBox.isLocalDemo) ||
+                nextRecent != current.recentBoxes
 
             current.copy(
                 discoveredBoxes = updated,
                 pairedBox = updatedPaired,
+                recentBoxes = nextRecent,
                 lastKnownLanHost = nextLanHost,
                 lastKnownLanPort = nextLanPort,
                 lastKnownBleAddress = nextBleAddr
@@ -356,6 +376,17 @@ object BridgeRepository {
         if (endpointsChanged) {
             persistConfig()
         }
+    }
+
+    private fun mergeIntoRecentBoxes(
+        current: List<DiscoveredBox>,
+        box: DiscoveredBox
+    ): List<DiscoveredBox> {
+        if (box.isLocalDemo || box.host == "127.0.0.1" || box.host.isBlank()) return current
+        val clean = box.copy(lastSeenMs = 0L, rssiDbm = null, estimatedDistanceMeters = null)
+        return (listOf(clean) + current.filterNot {
+            it.channel == clean.channel && it.host == clean.host && it.port == clean.port
+        }).take(10)
     }
 
     fun pruneStaleBoxes(maxAgeMs: Long) {
@@ -392,14 +423,53 @@ object BridgeRepository {
         _state.update { it.copy(bleScanning = active) }
     }
 
-    fun setBleEnabled(enabled: Boolean) {
-        _state.update { it.copy(bleEnabled = enabled) }
+    fun setConnectionMode(mode: ConnectionMode) {
+        _state.update { cur ->
+            val filteredDiscovered = cur.discoveredBoxes.filter { box ->
+                box.isLocalDemo ||
+                    (mode.allowsLan && box.channel == TransportChannel.LAN) ||
+                    (mode.allowsBle && box.channel == TransportChannel.BLE)
+            }
+            val currentPairedValid = cur.pairedBox?.let { p ->
+                p.isLocalDemo ||
+                    (mode.allowsLan && p.channel == TransportChannel.LAN) ||
+                    (mode.allowsBle && p.channel == TransportChannel.BLE)
+            } == true
+            val replacementPaired = if (currentPairedValid) {
+                cur.pairedBox
+            } else {
+                filteredDiscovered.firstOrNull { !it.isLocalDemo }
+                    ?: cur.recentBoxes.firstOrNull { box ->
+                        (mode.allowsLan && box.channel == TransportChannel.LAN) ||
+                            (mode.allowsBle && box.channel == TransportChannel.BLE)
+                    }
+                    ?: cur.pairedBox?.takeIf { it.isLocalDemo }
+            }
+            cur.copy(
+                connectionMode = mode,
+                bleEnabled = mode.allowsBle,
+                preferBleOverLan = (mode == ConnectionMode.BLE_ONLY),
+                proximityOnly2m = if (mode == ConnectionMode.LAN_ONLY) false else cur.proximityOnly2m,
+                discoveredBoxes = filteredDiscovered,
+                pairedBox = replacementPaired
+            )
+        }
         persistConfig()
     }
 
+    fun setBleEnabled(enabled: Boolean) {
+        val nextMode = if (!enabled) {
+            ConnectionMode.LAN_ONLY
+        } else if (_state.value.connectionMode == ConnectionMode.LAN_ONLY) {
+            ConnectionMode.AUTO
+        } else {
+            _state.value.connectionMode
+        }
+        setConnectionMode(nextMode)
+    }
+
     fun setPreferBleOverLan(preferBle: Boolean) {
-        _state.update { it.copy(preferBleOverLan = preferBle) }
-        persistConfig()
+        setConnectionMode(if (preferBle) ConnectionMode.BLE_ONLY else ConnectionMode.AUTO)
     }
 
     fun setProximityOnly2m(enabled: Boolean) {
@@ -444,6 +514,7 @@ object BridgeRepository {
             val nextBleAddr = if (!box.bleAddress.isNullOrBlank()) box.bleAddress else cur.lastKnownBleAddress
             cur.copy(
                 pairedBox = box,
+                recentBoxes = mergeIntoRecentBoxes(cur.recentBoxes, box),
                 lastKnownLanHost = nextLanHost,
                 lastKnownLanPort = nextLanPort,
                 lastKnownBleAddress = nextBleAddr,
@@ -455,14 +526,113 @@ object BridgeRepository {
     }
 
     fun addManualBox(context: Context, host: String, name: String) {
-        val box = DiscoveredBox(
-            id = "manual-$host",
-            name = name.ifBlank { "Box ($host)" },
-            host = host.trim(),
+        addRecentBox(
+            context = context,
+            name = name.ifBlank { "Box (${host.trim()})" },
+            endpoint = host.trim(),
+            channel = TransportChannel.LAN,
             port = BoxNetworkConstants.TCP_PORT
         )
+    }
+
+    fun addRecentBox(
+        context: Context,
+        name: String,
+        endpoint: String,
+        channel: TransportChannel,
+        port: Int = BoxNetworkConstants.TCP_PORT
+    ) {
+        val cleanEndpoint = endpoint.trim()
+        if (cleanEndpoint.isBlank() || cleanEndpoint == "127.0.0.1") return
+        val box = if (channel == TransportChannel.BLE) {
+            val normalizedMac = cleanEndpoint.uppercase()
+            DiscoveredBox(
+                id = "manual-ble-$normalizedMac",
+                name = name.trim().ifBlank { "Box BLE ($normalizedMac)" },
+                host = normalizedMac,
+                port = 0,
+                channel = TransportChannel.BLE,
+                bleAddress = normalizedMac
+            )
+        } else {
+            DiscoveredBox(
+                id = "manual-$cleanEndpoint",
+                name = name.trim().ifBlank { "Box ($cleanEndpoint)" },
+                host = cleanEndpoint,
+                port = port,
+                channel = TransportChannel.LAN
+            )
+        }
         upsertDiscoveredBox(box)
         selectPairedBox(context, box)
+    }
+
+    fun removeRecentBox(context: Context, box: DiscoveredBox) {
+        val app = context.applicationContext
+        boxLastSeenMap.remove(boxKey(box))
+        var replacementPaired: DiscoveredBox? = null
+        var updatedRecent: List<DiscoveredBox> = emptyList()
+        _state.update { cur ->
+            val nextRecent = cur.recentBoxes.filterNot {
+                it.channel == box.channel && it.host == box.host && it.port == box.port
+            }
+            val nextDiscovered = cur.discoveredBoxes.filterNot {
+                it.channel == box.channel && it.host == box.host && it.port == box.port
+            }
+            val removedPaired = cur.pairedBox?.let {
+                it.channel == box.channel && it.host == box.host && it.port == box.port
+            } == true
+            val nextPaired = if (removedPaired) {
+                nextDiscovered.firstOrNull { !it.isLocalDemo } ?: nextRecent.firstOrNull()
+            } else {
+                cur.pairedBox
+            }
+            val nextLanHost = if (box.channel == TransportChannel.LAN && cur.lastKnownLanHost == box.host) {
+                nextRecent.firstOrNull { it.channel == TransportChannel.LAN && !it.isLocalDemo }?.host
+            } else {
+                cur.lastKnownLanHost
+            }
+            val deletedBle = box.bleAddress ?: box.takeIf { it.channel == TransportChannel.BLE }?.host
+            val nextBleAddr = if (deletedBle != null && cur.lastKnownBleAddress?.equals(deletedBle, ignoreCase = true) == true) {
+                nextRecent.firstNotNullOfOrNull { it.bleAddress?.takeIf { addr -> addr.isNotBlank() } }
+            } else {
+                cur.lastKnownBleAddress
+            }
+            replacementPaired = nextPaired
+            updatedRecent = nextRecent
+            cur.copy(
+                recentBoxes = nextRecent,
+                discoveredBoxes = nextDiscovered,
+                pairedBox = nextPaired,
+                lastKnownLanHost = nextLanHost,
+                lastKnownBleAddress = nextBleAddr,
+                lastStatusBanner = "Đã xoá thiết bị ${box.name}"
+            )
+        }
+        ioScope.launch {
+            AppPreferences.clearStoredBoxReferences(app, box, replacementPaired, updatedRecent)
+        }
+    }
+
+    fun clearAllRecentBoxes(context: Context) {
+        val app = context.applicationContext
+        boxLastSeenMap.clear()
+        _state.update { cur ->
+            val keptDiscovered = cur.discoveredBoxes.filterNot {
+                it.id.startsWith("manual-") || it.id.startsWith("qr-") || !it.isLocalDemo
+            }
+            cur.copy(
+                recentBoxes = emptyList(),
+                discoveredBoxes = keptDiscovered,
+                pairedBox = keptDiscovered.firstOrNull(),
+                lastKnownLanHost = null,
+                lastKnownBleAddress = null,
+                lastStatusBanner = "Đã xoá toàn bộ thiết bị gần đây"
+            )
+        }
+        ioScope.launch {
+            AppPreferences.clearStoredBoxReferences(app, null, null, emptyList())
+        }
     }
 
     fun updateSettings(

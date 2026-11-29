@@ -34,6 +34,7 @@ import com.carmap.bridge.R
 import com.carmap.bridge.data.BridgeRepository
 import com.carmap.bridge.launcher.MapIntentLauncher
 import com.carmap.bridge.model.BridgeAction
+import com.carmap.bridge.model.ConnectionMode
 import com.carmap.bridge.model.LinkKind
 import com.carmap.bridge.model.MapProvider
 import com.carmap.bridge.model.ParsedMapLink
@@ -139,8 +140,11 @@ class BoxReceiverService : Service() {
                     }
                 }
             }
-            lan.start()
-            if (BridgeRepository.state.value.bleEnabled) {
+            val initMode = BridgeRepository.state.value.connectionMode
+            if (initMode.allowsLan) {
+                lan.start()
+            }
+            if (initMode.allowsBle && BridgeRepository.state.value.bleEnabled) {
                 ble.start()
             }
             // Box boot warmup: Wi-Fi & Bluetooth chips on Android Boxes often initialize 3–20s after boot.
@@ -148,15 +152,19 @@ class BoxReceiverService : Service() {
             for (waitMs in longArrayOf(2_000L, 4_000L, 7_000L, 12_000L)) {
                 delay(waitMs)
                 if (!isRunning) break
-                if (BridgeRepository.state.value.bleEnabled && !ble.isAdvertising) {
+                val curMode = BridgeRepository.state.value.connectionMode
+                if (curMode.allowsBle && BridgeRepository.state.value.bleEnabled && !ble.isAdvertising) {
                     ble.start()
                 }
-                lan.sendImmediateBeaconBurst()
+                if (curMode.allowsLan) {
+                    lan.sendImmediateBeaconBurst()
+                }
             }
         }
 
         registerWifiNetworkCallback()
         registerRadioWakeReceiver()
+        updateNotificationStatus()
         BridgeRepository.setBoxServiceRunning(true)
     }
 
@@ -164,10 +172,11 @@ class BoxReceiverService : Service() {
         runCatching {
             val receiver = object : BroadcastReceiver() {
                 override fun onReceive(ctx: Context, intent: Intent?) {
+                    val curState = BridgeRepository.state.value
                     when (intent?.action) {
                         BluetoothAdapter.ACTION_STATE_CHANGED -> {
                             val st = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)
-                            if (st == BluetoothAdapter.STATE_ON && BridgeRepository.state.value.bleEnabled) {
+                            if (st == BluetoothAdapter.STATE_ON && curState.connectionMode.allowsBle && curState.bleEnabled) {
                                 serviceScope.launch(Dispatchers.IO) {
                                     delay(500L)
                                     bleTransport?.start()
@@ -178,17 +187,20 @@ class BoxReceiverService : Service() {
                         }
                         WifiManager.WIFI_STATE_CHANGED_ACTION -> {
                             val st = intent.getIntExtra(WifiManager.EXTRA_WIFI_STATE, WifiManager.WIFI_STATE_UNKNOWN)
-                            if (st == WifiManager.WIFI_STATE_ENABLED) {
+                            if (st == WifiManager.WIFI_STATE_ENABLED && curState.connectionMode.allowsLan) {
                                 lanTransport?.sendImmediateBeaconBurst()
                             }
                         }
                         Intent.ACTION_SCREEN_ON -> {
                             // Box waking from ACC sleep: re-announce on LAN & ensure BLE is advertising
                             serviceScope.launch(Dispatchers.IO) {
-                                if (BridgeRepository.state.value.bleEnabled && bleTransport?.isAdvertising != true) {
+                                val latest = BridgeRepository.state.value
+                                if (latest.connectionMode.allowsBle && latest.bleEnabled && bleTransport?.isAdvertising != true) {
                                     bleTransport?.start()
                                 }
-                                lanTransport?.sendImmediateBeaconBurst()
+                                if (latest.connectionMode.allowsLan) {
+                                    lanTransport?.sendImmediateBeaconBurst()
+                                }
                             }
                         }
                     }
@@ -255,12 +267,23 @@ class BoxReceiverService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_REFRESH_BLE) {
-            if (BridgeRepository.state.value.bleEnabled) {
+        if (intent?.action == ACTION_REFRESH_BLE || intent?.action == ACTION_REFRESH_TRANSPORT) {
+            val st = BridgeRepository.state.value
+            val mode = st.connectionMode
+            serviceScope.launch(Dispatchers.IO) {
+                if (mode.allowsLan) {
+                    lanTransport?.start()
+                    lanTransport?.sendImmediateBeaconBurst()
+                } else {
+                    lanTransport?.stop()
+                }
+            }
+            if (mode.allowsBle && st.bleEnabled) {
                 bleTransport?.start()
             } else {
                 bleTransport?.stop()
             }
+            updateNotificationStatus()
         }
         return START_STICKY
     }
@@ -649,7 +672,12 @@ class BoxReceiverService : Service() {
 
     private fun updateNotificationStatus() {
         runCatching {
-            val channelLabel = if (bleActiveNow) "LAN + BLE" else "LAN"
+            val mode = BridgeRepository.state.value.connectionMode
+            val channelLabel = when (mode) {
+                ConnectionMode.LAN_ONLY -> "Chỉ LAN"
+                ConnectionMode.BLE_ONLY -> if (bleActiveNow) "Chỉ BLE" else "Chỉ BLE (đang chờ BT)"
+                ConnectionMode.AUTO -> if (bleActiveNow) "LAN + BLE" else "LAN"
+            }
             val text = if (receivedCount > 0 && !lastReceivedSummary.isNullOrBlank()) {
                 "$channelLabel · Đã nhận $receivedCount mục · Gần nhất: $lastReceivedSummary"
             } else {
@@ -684,18 +712,23 @@ class BoxReceiverService : Service() {
         private const val CHANNEL_ID = "carmap_box_receiver"
         private const val NOTIF_ID = 4829
         private const val ACTION_REFRESH_BLE = "com.carmap.bridge.REFRESH_BLE"
+        private const val ACTION_REFRESH_TRANSPORT = "com.carmap.bridge.REFRESH_TRANSPORT"
 
         fun start(context: Context) {
             val intent = Intent(context, BoxReceiverService::class.java)
             context.startForegroundService(intent)
         }
 
-        fun refreshBle(context: Context) {
+        fun refreshTransport(context: Context) {
             if (!BridgeRepository.state.value.boxServiceRunning) return
             val intent = Intent(context, BoxReceiverService::class.java).apply {
-                action = ACTION_REFRESH_BLE
+                action = ACTION_REFRESH_TRANSPORT
             }
             context.startService(intent)
+        }
+
+        fun refreshBle(context: Context) {
+            refreshTransport(context)
         }
 
         fun stop(context: Context) {
