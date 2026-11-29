@@ -64,6 +64,7 @@ class NavigationDispatchActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        BridgeRepository.init(this)
         renderIntent(intent)
     }
 

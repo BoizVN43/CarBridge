@@ -78,32 +78,36 @@ object CarBridgeConnectionManager {
     private val activeConnectedBoxId = AtomicReference<String?>(null)
 
     fun init(context: Context) {
+        if (!AppPreferences.isUserUnlocked(context)) return
+        BridgeRepository.init(context)
         if (!initialized.compareAndSet(false, true)) return
         val app = context.applicationContext
         appContext = app
 
-        AppPreferences.loadPendingOutbox(app)?.let { saved ->
-            val media = MediaLinkHelper.extractMediaLink(saved.rawText)
-            val web = if (media == null) MediaLinkHelper.extractGenericWebLink(saved.rawText) else null
-            val parsed = when {
-                media != null -> MediaLinkHelper.toParsedRecord(saved.rawText, media)
-                web != null -> MediaLinkHelper.toWebParsedRecord(saved.rawText, web)
-                else -> MapLinkResolver.parseImmediate(saved.rawText)
+        runCatching {
+            AppPreferences.loadPendingOutbox(app)?.let { saved ->
+                val media = MediaLinkHelper.extractMediaLink(saved.rawText)
+                val web = if (media == null) MediaLinkHelper.extractGenericWebLink(saved.rawText) else null
+                val parsed = when {
+                    media != null -> MediaLinkHelper.toParsedRecord(saved.rawText, media)
+                    web != null -> MediaLinkHelper.toWebParsedRecord(saved.rawText, web)
+                    else -> MapLinkResolver.parseImmediate(saved.rawText)
+                }
+                val action = when {
+                    media != null -> BridgeAction.MEDIA_LINK
+                    web != null -> BridgeAction.WEB_LINK
+                    else -> BridgeAction.MAP
+                }
+                pendingOutbox = PendingSendItem(
+                    rawText = saved.rawText,
+                    resolvedUrl = saved.resolvedUrl,
+                    parsed = parsed,
+                    preferredTarget = saved.preferredTarget,
+                    action = action,
+                    queuedAtMs = saved.queuedAtMs
+                )
+                BridgeRepository.setPendingQueueTitle(saved.title)
             }
-            val action = when {
-                media != null -> BridgeAction.MEDIA_LINK
-                web != null -> BridgeAction.WEB_LINK
-                else -> BridgeAction.MAP
-            }
-            pendingOutbox = PendingSendItem(
-                rawText = saved.rawText,
-                resolvedUrl = saved.resolvedUrl,
-                parsed = parsed,
-                preferredTarget = saved.preferredTarget,
-                action = action,
-                queuedAtMs = saved.queuedAtMs
-            )
-            BridgeRepository.setPendingQueueTitle(saved.title)
         }
 
         client = PhoneDiscoveryAndClient(

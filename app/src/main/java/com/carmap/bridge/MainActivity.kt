@@ -265,6 +265,11 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        BridgeRepository.init(this)
+        lifecycleScope.launch(Dispatchers.IO) {
+            runCatching { CarBridgeConnectionManager.init(this@MainActivity) }
+        }
+
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
                 != PackageManager.PERMISSION_GRANTED
@@ -553,7 +558,15 @@ class MainActivity : ComponentActivity() {
                                             onOpenSettings = { selectedTab = 1 },
                                             onReplayRecord = { rec ->
                                                 when (rec.parsed.kind) {
-                                                    LinkKind.MEDIA, LinkKind.WEB -> {
+                                                    LinkKind.MEDIA -> {
+                                                        val targetUrl = rec.intentUri.ifBlank { rec.parsed.resolvedUrl }
+                                                        MediaLinkHelper.launchMediaLink(
+                                                            context = this@MainActivity,
+                                                            rawUrl = targetUrl,
+                                                            preferYouTubeMusic = state.preferYouTubeMusicOnBox
+                                                        )
+                                                    }
+                                                    LinkKind.WEB -> {
                                                         runCatching {
                                                             startActivity(
                                                                 Intent(Intent.ACTION_VIEW, Uri.parse(rec.parsed.resolvedUrl))

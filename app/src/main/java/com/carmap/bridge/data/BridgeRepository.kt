@@ -59,6 +59,7 @@ data class BridgeUiState(
     val rootSilentInstall: Boolean = true,
     val rootAutoEnableRadios: Boolean = false,
     val autoOpenOnBox: Boolean = true,
+    val preferYouTubeMusicOnBox: Boolean = true,
     val simulatePreviewOnEmulator: Boolean = false,
     val boxPreferredTarget: MapProvider = MapProvider.AUTO,
     val discoveredBoxes: List<DiscoveredBox> = emptyList(),
@@ -81,6 +82,14 @@ object BridgeRepository {
     val state: StateFlow<BridgeUiState> = _state.asStateFlow()
 
     private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    @Volatile
+    private var ceInitialized: Boolean = false
+    @Volatile
+    private var dpBootstrapped: Boolean = false
+    @Volatile
+    private var heavyLoaded: Boolean = false
+    @Volatile
+    private var pendingCollectionsPersist: Boolean = false
     private var appContext: Context? = null
     private var configPersistJob: Job? = null
     private val boxLastSeenMap = ConcurrentHashMap<String, Long>()
@@ -98,14 +107,47 @@ object BridgeRepository {
         }
     }
 
+    @Synchronized
     fun init(context: Context) {
-        if (appContext != null) return
+        if (ceInitialized) return
         val app = context.applicationContext
-        appContext = app
-        deviceInstanceId = AppPreferences.getOrCreateInstanceId(app)
-        // Fast synchronous load of lightweight config only (no JSON parsing on Main Thread)
+        if (!AppPreferences.isUserUnlocked(app)) {
+            if (dpBootstrapped) return
+            runCatching {
+                deviceInstanceId = AppPreferences.getOrCreateInstanceId(app)
+                val dpCore = AppPreferences.loadFastCoreState(app)
+                _state.update { cur ->
+                    dpCore.copy(
+                        boxServiceRunning = cur.boxServiceRunning,
+                        bleAdvertising = cur.bleAdvertising,
+                        bleScanning = cur.bleScanning,
+                        rootDetected = cur.rootDetected,
+                        discoveredBoxes = if (cur.discoveredBoxes.isNotEmpty()) cur.discoveredBoxes else dpCore.discoveredBoxes,
+                        pairedBox = dpCore.pairedBox ?: cur.pairedBox
+                    )
+                }
+                dpBootstrapped = true
+            }
+            return
+        }
+
+        // Load CE state BEFORE marking initialized so any transient error never locks out init()
+        val id = AppPreferences.getOrCreateInstanceId(app)
         val core = AppPreferences.loadFastCoreState(app)
-        _state.value = core
+        deviceInstanceId = id
+        appContext = app
+        ceInitialized = true
+
+        _state.update { cur ->
+            core.copy(
+                boxServiceRunning = cur.boxServiceRunning,
+                bleAdvertising = cur.bleAdvertising,
+                bleScanning = cur.bleScanning,
+                rootDetected = cur.rootDetected,
+                discoveredBoxes = if (cur.discoveredBoxes.isNotEmpty()) cur.discoveredBoxes else core.discoveredBoxes,
+                pairedBox = core.pairedBox ?: cur.pairedBox
+            )
+        }
         core.pairedBox?.let { pushDirectShareShortcut(app, it) }
 
         // Load heavier JSON collections asynchronously off Main Thread
@@ -113,20 +155,26 @@ object BridgeRepository {
             val heavy = AppPreferences.loadHeavyCollections(app)
             _state.update { cur ->
                 cur.copy(
-                    history = if (cur.history.isEmpty()) heavy.history else cur.history,
-                    savedPlaces = if (cur.savedPlaces.isEmpty()) heavy.savedPlaces else cur.savedPlaces,
-                    clipboardHistory = if (cur.clipboardHistory.isEmpty()) heavy.clipboardHistory else cur.clipboardHistory,
+                    history = (cur.history + heavy.history).distinctBy { it.id }.take(40),
+                    savedPlaces = (cur.savedPlaces + heavy.savedPlaces).distinctBy { it.id }.take(12),
+                    clipboardHistory = (cur.clipboardHistory + heavy.clipboardHistory).distinct().take(8),
                     parkingPin = cur.parkingPin ?: heavy.parkingPin,
                     pendingQueueTitle = cur.pendingQueueTitle ?: heavy.pendingQueueTitle
                 )
             }
-            if (heavy.savedPlaces.isNotEmpty()) {
+            heavyLoaded = true
+            if (pendingCollectionsPersist) {
+                pendingCollectionsPersist = false
+                AppPreferences.saveCollectionsOnly(app, _state.value)
+            }
+            if (_state.value.savedPlaces.isNotEmpty()) {
                 CarBridgeWidgetProvider.requestUpdate(app)
             }
         }
     }
 
     private fun persistConfig(debounced: Boolean = false) {
+        if (!ceInitialized) return
         val ctx = appContext ?: return
         if (debounced) {
             configPersistJob?.cancel()
@@ -136,15 +184,18 @@ object BridgeRepository {
             }
         } else {
             configPersistJob?.cancel()
-            val snapshot = _state.value
-            ioScope.launch { AppPreferences.saveConfigOnly(ctx, snapshot) }
+            ioScope.launch { AppPreferences.saveConfigOnly(ctx, _state.value) }
         }
     }
 
     private fun persistCollections() {
+        if (!ceInitialized) return
+        if (!heavyLoaded) {
+            pendingCollectionsPersist = true
+            return
+        }
         val ctx = appContext ?: return
-        val snapshot = _state.value
-        ioScope.launch { AppPreferences.saveCollectionsOnly(ctx, snapshot) }
+        ioScope.launch { AppPreferences.saveCollectionsOnly(ctx, _state.value) }
     }
 
     fun setThemeMode(mode: ThemeMode) {
@@ -418,6 +469,7 @@ object BridgeRepository {
         boxName: String? = null,
         pin: String? = null,
         autoOpen: Boolean? = null,
+        preferYouTubeMusicOnBox: Boolean? = null,
         simulatePreview: Boolean? = null,
         boxPreferredTarget: MapProvider? = null
     ) {
@@ -426,13 +478,14 @@ object BridgeRepository {
                 boxName = boxName ?: it.boxName,
                 pairingPin = pin ?: it.pairingPin,
                 autoOpenOnBox = autoOpen ?: it.autoOpenOnBox,
+                preferYouTubeMusicOnBox = preferYouTubeMusicOnBox ?: it.preferYouTubeMusicOnBox,
                 simulatePreviewOnEmulator = simulatePreview ?: it.simulatePreviewOnEmulator,
                 boxPreferredTarget = boxPreferredTarget ?: it.boxPreferredTarget
             )
         }
         val isTypingEdit = (boxName != null || pin != null) &&
-            autoOpen == null && simulatePreview == null &&
-            boxPreferredTarget == null
+            autoOpen == null && preferYouTubeMusicOnBox == null &&
+            simulatePreview == null && boxPreferredTarget == null
         persistConfig(debounced = isTypingEdit)
     }
 

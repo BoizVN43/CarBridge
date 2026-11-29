@@ -26,6 +26,11 @@ class BootReceiver : BroadcastReceiver() {
             if (btState != BluetoothAdapter.STATE_ON) return
         }
 
+        // Upgrade repository from Direct Boot mirror to full CE storage as soon as unlocked
+        if (AppPreferences.isUserUnlocked(context)) {
+            runCatching { BridgeRepository.init(context) }
+        }
+
         // 1) Android Box role: auto-start & keep BoxReceiverService alive
         if (AppPreferences.shouldAutoStartOnBoot(context)) {
             runCatching {
@@ -34,7 +39,7 @@ class BootReceiver : BroadcastReceiver() {
                     Log.i("CarBridgeBoot", "Auto-starting BoxReceiverService on $action")
                     BoxReceiverService.start(context)
                     AppPreferences.recordBootAutoStart(context, shortTriggerName(action))
-                } else if (action == BluetoothAdapter.ACTION_STATE_CHANGED) {
+                } else if (action == BluetoothAdapter.ACTION_STATE_CHANGED || action == Intent.ACTION_USER_UNLOCKED) {
                     BoxReceiverService.refreshBle(context)
                 }
                 BoxWatchdogJobService.schedule(context)

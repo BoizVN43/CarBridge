@@ -67,6 +67,7 @@ import com.carmap.bridge.model.DeviceRole
 import com.carmap.bridge.model.MapProvider
 import com.carmap.bridge.model.ThemeMode
 import com.carmap.bridge.network.BleStatus
+import com.carmap.bridge.parser.MediaLinkHelper
 import com.carmap.bridge.ui.components.BoxQrPairingDialog
 import com.carmap.bridge.ui.components.CockpitPill
 import com.carmap.bridge.ui.components.PhoneQrPairInputDialog
@@ -692,6 +693,9 @@ private fun AutoLaunchSettingsCard(
     onToggleBoxService: (Boolean) -> Unit,
     onToggleAutoStartOnBoot: (Boolean) -> Unit
 ) {
+    val context = LocalContext.current
+    val detectedYtMusic = remember { MediaLinkHelper.resolveBestYouTubeMusicApp(context) }
+
     SettingsGroupCard(title = "TỰ KHỞI ĐỘNG & MỞ BẢN ĐỒ") {
         SettingsToggleRow(
             title = "Tự khởi động ngầm khi Box bật nguồn",
@@ -716,6 +720,16 @@ private fun AutoLaunchSettingsCard(
             checked = state.autoOpenOnBox,
             adaptive = adaptive,
             onCheckedChange = { BridgeRepository.updateSettings(autoOpen = it) }
+        )
+        SettingsDivider()
+        SettingsToggleRow(
+            title = "Chuyển link YouTube sang YT Music",
+            subtitle = detectedYtMusic?.let {
+                "Đang dùng: ${it.displayName} • Mở link YouTube / YT Music trực tiếp vào app"
+            } ?: "Tự chuyển link YouTube / YT Music sang app YT Music (Morphe / ReVanced / gốc) trên Box",
+            checked = state.preferYouTubeMusicOnBox,
+            adaptive = adaptive,
+            onCheckedChange = { BridgeRepository.updateSettings(preferYouTubeMusicOnBox = it) }
         )
         SettingsDivider()
 

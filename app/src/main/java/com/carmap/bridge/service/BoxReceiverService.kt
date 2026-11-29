@@ -433,10 +433,14 @@ class BoxReceiverService : Service() {
         transportUsed: String
     ): Pair<Boolean, String> {
         val media = MediaLinkHelper.extractMediaLink(packet.rawText)
+            ?: MediaLinkHelper.extractMediaLink(packet.resolvedUrl)
         val url = media?.url ?: packet.resolvedUrl.ifBlank { packet.rawText.trim() }
         val serviceName = media?.serviceName ?: "Media"
         val parsed = if (media != null) {
-            MediaLinkHelper.toParsedRecord(packet.rawText, media)
+            MediaLinkHelper.toParsedRecord(
+                rawText = if (packet.rawText.contains("http", ignoreCase = true)) packet.rawText else url,
+                media = media
+            )
         } else {
             ParsedMapLink(
                 rawInput = packet.rawText,
@@ -448,29 +452,29 @@ class BoxReceiverService : Service() {
             )
         }
 
+        val preferYtMusic = BridgeRepository.state.value.preferYouTubeMusicOnBox
         acquireBriefWakeLock()
-        val opened = withContext(Dispatchers.Main.immediate) {
-            runCatching {
-                val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
-                }
-                startActivity(intent)
-                true
-            }.getOrDefault(false)
+        val launchRes = withContext(Dispatchers.Main.immediate) {
+            MediaLinkHelper.launchMediaLink(
+                context = this@BoxReceiverService,
+                rawUrl = url,
+                preferYouTubeMusic = preferYtMusic
+            )
         }
+        val targetDisplay = launchRes.targetAppName ?: serviceName
 
         BridgeRepository.recordTransfer(
             direction = "NHẬN MEDIA",
             peerName = "${packet.senderName} ($remoteEndpoint)",
             parsed = parsed,
             targetProvider = MapProvider.UNKNOWN,
-            intentUri = url,
+            intentUri = launchRes.launchedUrl,
             transportUsed = transportUsed,
-            status = if (opened) "Đã mở $serviceName" else "Đã nhận link $serviceName"
+            status = if (launchRes.opened) "Đã mở $targetDisplay" else "Đã nhận link $serviceName"
         )
-        BridgeRepository.setStatusBanner("Box vừa mở $serviceName")
+        BridgeRepository.setStatusBanner("Box vừa mở $targetDisplay")
         noteReceivedItem(parsed.title)
-        return true to "Box đã mở $serviceName"
+        return true to "Box đã mở $targetDisplay"
     }
 
     private suspend fun handleWebLink(

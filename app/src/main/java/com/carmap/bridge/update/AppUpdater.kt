@@ -8,6 +8,7 @@ import android.os.Build
 import android.provider.Settings
 import androidx.core.content.FileProvider
 import androidx.core.content.pm.PackageInfoCompat
+import com.carmap.bridge.data.AppPreferences
 import com.carmap.bridge.util.CarBridgeNotifier
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -101,6 +102,7 @@ object AppUpdater {
     }
 
     fun loadCachedAvailability(context: Context) {
+        if (!AppPreferences.isUserUnlocked(context)) return
         val raw = context.getSharedPreferences(PREFS_OTA, Context.MODE_PRIVATE)
             .getString(KEY_CACHED_RELEASE_JSON, null)
             ?: return
@@ -128,6 +130,7 @@ object AppUpdater {
 
     private fun saveCachedAvailability(context: Context, release: RemoteReleaseInfo) {
         _availableUpdate.value = release
+        if (!AppPreferences.isUserUnlocked(context)) return
         val json = JSONObject().apply {
             put("versionName", release.versionName)
             put("versionCode", release.versionCode ?: -1L)
@@ -144,6 +147,7 @@ object AppUpdater {
 
     private fun clearCachedAvailability(context: Context) {
         _availableUpdate.value = null
+        if (!AppPreferences.isUserUnlocked(context)) return
         context.getSharedPreferences(PREFS_OTA, Context.MODE_PRIVATE)
             .edit().remove(KEY_CACHED_RELEASE_JSON).apply()
     }
@@ -173,6 +177,7 @@ object AppUpdater {
     }
 
     private fun presentAutoDialogIfUnseen(context: Context, release: RemoteReleaseInfo, autoShowDialog: Boolean) {
+        if (!AppPreferences.isUserUnlocked(context)) return
         val versionKey = "${release.versionCode ?: 0L}_${release.versionName}"
         val prefs = context.getSharedPreferences(PREFS_OTA, Context.MODE_PRIVATE)
         val lastNotified = prefs.getString(KEY_NOTIFIED_VERSION, null)
@@ -198,6 +203,9 @@ object AppUpdater {
         forceBypassCooldown: Boolean = false,
         autoShowDialog: Boolean = false
     ): OtaUpdateState = withContext(Dispatchers.IO) {
+        if (!AppPreferences.isUserUnlocked(context)) {
+            return@withContext _state.value
+        }
         if (!checkInProgress.compareAndSet(false, true)) {
             return@withContext _state.value
         }

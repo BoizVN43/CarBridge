@@ -2,6 +2,7 @@ package com.carmap.bridge.data
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.os.UserManager
 import com.carmap.bridge.model.DeviceRole
 import com.carmap.bridge.model.DiscoveredBox
 import com.carmap.bridge.model.LinkKind
@@ -53,6 +54,7 @@ object AppPreferences {
     private const val KEY_LAST_BLE_ADDR = "last_known_ble_addr"
     private const val KEY_LAST_AUTO_CONNECT_NOTE = "last_auto_connect_note"
     private const val KEY_AUTO_OPEN = "auto_open"
+    private const val KEY_PREFER_YT_MUSIC_ON_BOX = "prefer_yt_music_on_box"
     private const val KEY_ROOT_MODE_ENABLED = "root_mode_enabled"
     private const val KEY_ROOT_AUTO_SPLIT = "root_auto_split_screen"
     private const val KEY_ROOT_SILENT_INSTALL = "root_silent_install"
@@ -73,6 +75,14 @@ object AppPreferences {
     private const val KEY_PARKING_PIN_JSON = "parking_pin_json"
     private const val KEY_PENDING_OUTBOX_JSON = "pending_outbox_json"
 
+    private val writeLock = Any()
+
+    fun isUserUnlocked(context: Context): Boolean {
+        return runCatching {
+            context.applicationContext.getSystemService(UserManager::class.java)?.isUserUnlocked != false
+        }.getOrDefault(true)
+    }
+
     private fun prefs(context: Context): SharedPreferences =
         context.applicationContext.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
 
@@ -89,6 +99,7 @@ object AppPreferences {
             val autoStart = dp.getBoolean(KEY_AUTO_START_ON_BOOT, true)
             return configured && role == DeviceRole.CAR_BOX_RECEIVER.name && autoStart
         }
+        if (!isUserUnlocked(context)) return false
         return runCatching {
             val p = prefs(context)
             p.getBoolean(KEY_ROLE_CONFIGURED, false) &&
@@ -98,6 +109,7 @@ object AppPreferences {
     }
 
     fun shouldAutoConnectOnPhone(context: Context): Boolean {
+        if (!isUserUnlocked(context)) return false
         return runCatching {
             val p = prefs(context)
             p.getBoolean(KEY_ROLE_CONFIGURED, false) &&
@@ -107,6 +119,7 @@ object AppPreferences {
     }
 
     fun recordAutoConnectEvent(context: Context, triggerLabel: String) {
+        if (!isUserUnlocked(context)) return
         val fmt = java.text.SimpleDateFormat("HH:mm dd/MM", java.util.Locale.getDefault())
         val note = "${fmt.format(java.util.Date())} ($triggerLabel)"
         runCatching {
@@ -120,22 +133,40 @@ object AppPreferences {
         runCatching {
             bootPrefs(context).edit().putString(KEY_LAST_BOOT_START_NOTE, note).apply()
         }
-        runCatching {
-            prefs(context).edit().putString(KEY_LAST_BOOT_START_NOTE, note).apply()
+        if (isUserUnlocked(context)) {
+            runCatching {
+                prefs(context).edit().putString(KEY_LAST_BOOT_START_NOTE, note).apply()
+            }
         }
     }
 
     fun getOrCreateInstanceId(context: Context): String {
+        val dp = runCatching { bootPrefs(context) }.getOrNull()
+        if (!isUserUnlocked(context)) {
+            val dpId = dp?.getString(KEY_DEVICE_INSTANCE_ID, null)
+            return if (!dpId.isNullOrBlank()) dpId else "cb-directboot"
+        }
         val p = prefs(context)
         val existing = p.getString(KEY_DEVICE_INSTANCE_ID, null)
-        if (!existing.isNullOrBlank()) return existing
-        val created = "cb-" + java.util.UUID.randomUUID().toString().take(8)
-        p.edit().putString(KEY_DEVICE_INSTANCE_ID, created).apply()
-        return created
+            ?: dp?.getString(KEY_DEVICE_INSTANCE_ID, null)
+        val resolved = if (!existing.isNullOrBlank()) {
+            existing
+        } else {
+            "cb-" + java.util.UUID.randomUUID().toString().take(8)
+        }
+        if (p.getString(KEY_DEVICE_INSTANCE_ID, null).isNullOrBlank()) {
+            p.edit().putString(KEY_DEVICE_INSTANCE_ID, resolved).apply()
+        }
+        if (dp != null && dp.getString(KEY_DEVICE_INSTANCE_ID, null).isNullOrBlank()) {
+            runCatching { dp.edit().putString(KEY_DEVICE_INSTANCE_ID, resolved).apply() }
+        }
+        return resolved
     }
 
-    fun loadFastCoreState(context: Context): BridgeUiState {
-        val p = prefs(context)
+    private fun readCoreStateFromPrefs(
+        p: SharedPreferences,
+        bootNoteFallback: String?
+    ): BridgeUiState {
         val theme = runCatching {
             ThemeMode.valueOf(p.getString(KEY_THEME_MODE, ThemeMode.DARK.name)!!)
         }.getOrDefault(ThemeMode.DARK)
@@ -166,8 +197,7 @@ object AppPreferences {
             null
         }
 
-        val lastBootNote = runCatching { bootPrefs(context).getString(KEY_LAST_BOOT_START_NOTE, null) }.getOrNull()
-            ?: p.getString(KEY_LAST_BOOT_START_NOTE, null)
+        val lastBootNote = bootNoteFallback ?: p.getString(KEY_LAST_BOOT_START_NOTE, null)
         val lastAutoConnectNote = p.getString(KEY_LAST_AUTO_CONNECT_NOTE, null)
         val lastLanHost = p.getString(KEY_LAST_LAN_HOST, null)
             ?: pairedBox?.takeIf { it.channel == TransportChannel.LAN && !it.isLocalDemo }?.host
@@ -196,13 +226,106 @@ object AppPreferences {
             rootSilentInstall = p.getBoolean(KEY_ROOT_SILENT_INSTALL, true),
             rootAutoEnableRadios = p.getBoolean(KEY_ROOT_AUTO_RADIOS, false),
             autoOpenOnBox = p.getBoolean(KEY_AUTO_OPEN, true),
+            preferYouTubeMusicOnBox = p.getBoolean(KEY_PREFER_YT_MUSIC_ON_BOX, true),
             simulatePreviewOnEmulator = p.getBoolean(KEY_SIMULATE_PREVIEW, false),
             boxPreferredTarget = boxTarget,
             pairedBox = pairedBox
         )
     }
 
+    private fun writeCoreConfig(
+        editor: SharedPreferences.Editor,
+        state: BridgeUiState,
+        instanceId: String? = null
+    ) {
+        if (!instanceId.isNullOrBlank()) {
+            editor.putString(KEY_DEVICE_INSTANCE_ID, instanceId)
+        }
+        editor.putString(KEY_THEME_MODE, state.themeMode.name)
+        editor.putString(KEY_ROLE, state.role.name)
+        editor.putBoolean(KEY_ROLE_CONFIGURED, state.roleConfigured)
+        editor.putBoolean(KEY_AUTO_START_ON_BOOT, state.autoStartOnBoot)
+        editor.putString(KEY_BOX_NAME, state.boxName)
+        editor.putString(KEY_PAIRING_PIN, state.pairingPin)
+        editor.putBoolean(KEY_BLE_ENABLED, state.bleEnabled)
+        editor.putBoolean(KEY_PREFER_BLE, state.preferBleOverLan)
+        editor.putBoolean(KEY_PROXIMITY_ONLY_2M, state.proximityOnly2m)
+        editor.putBoolean(KEY_AUTO_CONNECT_PHONE, state.autoConnectOnCarBt)
+        if (!state.lastKnownLanHost.isNullOrBlank()) {
+            editor.putString(KEY_LAST_LAN_HOST, state.lastKnownLanHost)
+            editor.putInt(KEY_LAST_LAN_PORT, state.lastKnownLanPort)
+        }
+        if (!state.lastKnownBleAddress.isNullOrBlank()) {
+            editor.putString(KEY_LAST_BLE_ADDR, state.lastKnownBleAddress)
+        }
+        editor.putBoolean(KEY_AUTO_OPEN, state.autoOpenOnBox)
+        editor.putBoolean(KEY_PREFER_YT_MUSIC_ON_BOX, state.preferYouTubeMusicOnBox)
+        editor.putBoolean(KEY_ROOT_MODE_ENABLED, state.rootModeEnabled)
+        editor.putBoolean(KEY_ROOT_AUTO_SPLIT, state.rootAutoSplitScreen)
+        editor.putBoolean(KEY_ROOT_SILENT_INSTALL, state.rootSilentInstall)
+        editor.putBoolean(KEY_ROOT_AUTO_RADIOS, state.rootAutoEnableRadios)
+        editor.putBoolean(KEY_SIMULATE_PREVIEW, state.simulatePreviewOnEmulator)
+        editor.putString(KEY_BOX_TARGET, state.boxPreferredTarget.name)
+
+        val box = state.pairedBox
+        if (box != null && !box.isLocalDemo && box.host != "127.0.0.1") {
+            editor.putString(KEY_PAIRED_ID, box.id)
+            editor.putString(KEY_PAIRED_NAME, box.name)
+            editor.putString(KEY_PAIRED_HOST, box.host)
+            editor.putInt(KEY_PAIRED_PORT, box.port)
+            editor.putString(KEY_PAIRED_CHANNEL, box.channel.name)
+            editor.putString(KEY_PAIRED_BLE, box.bleAddress)
+        }
+    }
+
+    fun loadFastCoreState(context: Context): BridgeUiState {
+        val dp = runCatching { bootPrefs(context) }.getOrNull()
+        val dpBootNote = runCatching { dp?.getString(KEY_LAST_BOOT_START_NOTE, null) }.getOrNull()
+        if (!isUserUnlocked(context)) {
+            return if (dp != null) readCoreStateFromPrefs(dp, dpBootNote) else BridgeUiState()
+        }
+
+        val p = prefs(context)
+        val bootNote = dpBootNote ?: p.getString(KEY_LAST_BOOT_START_NOTE, null)
+        val pConfigured = p.getBoolean(KEY_ROLE_CONFIGURED, false)
+        val dpConfigured = dp?.getBoolean(KEY_ROLE_CONFIGURED, false) == true
+
+        // Self-heal CE preferences from Device-Protected mirror if CE was wiped/empty
+        if (!pConfigured && dp != null && dpConfigured) {
+            val recovered = readCoreStateFromPrefs(dp, bootNote)
+            val recoveredId = dp.getString(KEY_DEVICE_INSTANCE_ID, null)
+            val ceEditor = p.edit()
+            writeCoreConfig(ceEditor, recovered, recoveredId)
+            recovered.lastAutoConnectNote?.let { ceEditor.putString(KEY_LAST_AUTO_CONNECT_NOTE, it) }
+            recovered.lastBootStartNote?.let { ceEditor.putString(KEY_LAST_BOOT_START_NOTE, it) }
+            ceEditor.apply()
+            return recovered
+        }
+
+        val core = readCoreStateFromPrefs(p, bootNote)
+        // One-time backfill mirror from CE -> Device-Protected storage for devices upgrading from <= v1.6.0
+        if (pConfigured && dp != null && (!dp.getBoolean(KEY_ROLE_CONFIGURED, false) || !dp.contains(KEY_BOX_NAME))) {
+            val ceId = p.getString(KEY_DEVICE_INSTANCE_ID, null)
+            runCatching {
+                val dpEditor = dp.edit()
+                writeCoreConfig(dpEditor, core, ceId)
+                bootNote?.let { dpEditor.putString(KEY_LAST_BOOT_START_NOTE, it) }
+                dpEditor.apply()
+            }
+        }
+        return core
+    }
+
     fun loadHeavyCollections(context: Context): LoadedHeavyCollections {
+        if (!isUserUnlocked(context)) {
+            return LoadedHeavyCollections(
+                history = emptyList(),
+                savedPlaces = emptyList(),
+                clipboardHistory = emptyList(),
+                parkingPin = null,
+                pendingQueueTitle = null
+            )
+        }
         val p = prefs(context)
         return LoadedHeavyCollections(
             history = parseHistoryJson(p.getString(KEY_HISTORY_JSON, null)),
@@ -226,65 +349,48 @@ object AppPreferences {
     }
 
     fun saveConfigOnly(context: Context, state: BridgeUiState) {
-        prefs(context).edit().apply {
-            putString(KEY_THEME_MODE, state.themeMode.name)
-            putString(KEY_ROLE, state.role.name)
-            putBoolean(KEY_ROLE_CONFIGURED, state.roleConfigured)
-            putBoolean(KEY_AUTO_START_ON_BOOT, state.autoStartOnBoot)
-            putString(KEY_BOX_NAME, state.boxName)
-            putString(KEY_PAIRING_PIN, state.pairingPin)
-            putBoolean(KEY_BLE_ENABLED, state.bleEnabled)
-            putBoolean(KEY_PREFER_BLE, state.preferBleOverLan)
-            putBoolean(KEY_PROXIMITY_ONLY_2M, state.proximityOnly2m)
-            putBoolean(KEY_AUTO_CONNECT_PHONE, state.autoConnectOnCarBt)
-            if (!state.lastKnownLanHost.isNullOrBlank()) {
-                putString(KEY_LAST_LAN_HOST, state.lastKnownLanHost)
-                putInt(KEY_LAST_LAN_PORT, state.lastKnownLanPort)
+        if (!isUserUnlocked(context)) return
+        synchronized(writeLock) {
+            val p = prefs(context)
+            val dp = runCatching { bootPrefs(context) }.getOrNull()
+            // Guard against blind reset overwriting an already-configured device role
+            if (!state.roleConfigured) {
+                val alreadyConfigured = p.getBoolean(KEY_ROLE_CONFIGURED, false) ||
+                    (dp?.getBoolean(KEY_ROLE_CONFIGURED, false) == true)
+                if (alreadyConfigured) return
             }
-            if (!state.lastKnownBleAddress.isNullOrBlank()) {
-                putString(KEY_LAST_BLE_ADDR, state.lastKnownBleAddress)
-            }
-            putBoolean(KEY_AUTO_OPEN, state.autoOpenOnBox)
-            putBoolean(KEY_ROOT_MODE_ENABLED, state.rootModeEnabled)
-            putBoolean(KEY_ROOT_AUTO_SPLIT, state.rootAutoSplitScreen)
-            putBoolean(KEY_ROOT_SILENT_INSTALL, state.rootSilentInstall)
-            putBoolean(KEY_ROOT_AUTO_RADIOS, state.rootAutoEnableRadios)
-            putBoolean(KEY_SIMULATE_PREVIEW, state.simulatePreviewOnEmulator)
-            putString(KEY_BOX_TARGET, state.boxPreferredTarget.name)
+            val instanceId = p.getString(KEY_DEVICE_INSTANCE_ID, null)
+                ?: dp?.getString(KEY_DEVICE_INSTANCE_ID, null)
 
-            val box = state.pairedBox
-            if (box != null) {
-                putString(KEY_PAIRED_ID, box.id)
-                putString(KEY_PAIRED_NAME, box.name)
-                putString(KEY_PAIRED_HOST, box.host)
-                putInt(KEY_PAIRED_PORT, box.port)
-                putString(KEY_PAIRED_CHANNEL, box.channel.name)
-                putString(KEY_PAIRED_BLE, box.bleAddress)
+            val ceEditor = p.edit()
+            writeCoreConfig(ceEditor, state, instanceId)
+            ceEditor.commit()
+
+            // Mirror full lightweight config into Device-Protected Storage so Direct Boot works & CE can self-heal
+            if (dp != null) {
+                runCatching {
+                    val dpEditor = dp.edit()
+                    writeCoreConfig(dpEditor, state, instanceId)
+                    dpEditor.commit()
+                }
             }
-            apply()
-        }
-        // Mirror boot flags into Device-Protected Storage so LOCKED_BOOT_COMPLETED works before unlock
-        runCatching {
-            bootPrefs(context).edit()
-                .putString(KEY_ROLE, state.role.name)
-                .putBoolean(KEY_ROLE_CONFIGURED, state.roleConfigured)
-                .putBoolean(KEY_AUTO_START_ON_BOOT, state.autoStartOnBoot)
-                .apply()
         }
     }
 
     fun saveCollectionsOnly(context: Context, state: BridgeUiState) {
-        prefs(context).edit().apply {
-            putString(KEY_HISTORY_JSON, serializeHistory(state.history))
-            putString(KEY_SAVED_PLACES_JSON, serializeSavedPlaces(state.savedPlaces))
-            putString(KEY_CLIPBOARD_HISTORY_JSON, serializeClipboardHistory(state.clipboardHistory))
+        if (!isUserUnlocked(context)) return
+        synchronized(writeLock) {
+            val editor = prefs(context).edit()
+            editor.putString(KEY_HISTORY_JSON, serializeHistory(state.history))
+            editor.putString(KEY_SAVED_PLACES_JSON, serializeSavedPlaces(state.savedPlaces))
+            editor.putString(KEY_CLIPBOARD_HISTORY_JSON, serializeClipboardHistory(state.clipboardHistory))
             val pin = state.parkingPin
             if (pin != null) {
-                putString(KEY_PARKING_PIN_JSON, serializeParkingPin(pin))
+                editor.putString(KEY_PARKING_PIN_JSON, serializeParkingPin(pin))
             } else {
-                remove(KEY_PARKING_PIN_JSON)
+                editor.remove(KEY_PARKING_PIN_JSON)
             }
-            apply()
+            editor.commit()
         }
     }
 
@@ -294,23 +400,27 @@ object AppPreferences {
     }
 
     fun savePendingOutbox(context: Context, item: PersistedOutboxItem?) {
-        val editor = prefs(context).edit()
-        if (item == null) {
-            editor.remove(KEY_PENDING_OUTBOX_JSON)
-        } else {
-            val json = JSONObject().apply {
-                put("rawText", item.rawText)
-                put("resolvedUrl", item.resolvedUrl)
-                put("title", item.title)
-                put("preferredTarget", item.preferredTarget.name)
-                put("queuedAtMs", item.queuedAtMs)
-            }.toString()
-            editor.putString(KEY_PENDING_OUTBOX_JSON, json)
+        if (!isUserUnlocked(context)) return
+        synchronized(writeLock) {
+            val editor = prefs(context).edit()
+            if (item == null) {
+                editor.remove(KEY_PENDING_OUTBOX_JSON)
+            } else {
+                val json = JSONObject().apply {
+                    put("rawText", item.rawText)
+                    put("resolvedUrl", item.resolvedUrl)
+                    put("title", item.title)
+                    put("preferredTarget", item.preferredTarget.name)
+                    put("queuedAtMs", item.queuedAtMs)
+                }.toString()
+                editor.putString(KEY_PENDING_OUTBOX_JSON, json)
+            }
+            editor.commit()
         }
-        editor.apply()
     }
 
     fun loadPendingOutbox(context: Context): PersistedOutboxItem? {
+        if (!isUserUnlocked(context)) return null
         val raw = prefs(context).getString(KEY_PENDING_OUTBOX_JSON, null) ?: return null
         return runCatching {
             val o = JSONObject(raw)
