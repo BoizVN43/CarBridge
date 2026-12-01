@@ -716,7 +716,7 @@ object CarBridgeConnectionManager {
         pruneJob = scope.launch {
             while (isActive) {
                 delay(5000L)
-                BridgeRepository.pruneStaleBoxes(maxAgeMs = 14_000L)
+                BridgeRepository.pruneStaleBoxes(maxAgeMs = 30_000L)
                 val ctx = appContext
                 val state = BridgeRepository.state.value
                 var stillHasOnlineBox = state.discoveredBoxes.any { !it.isLocalDemo }

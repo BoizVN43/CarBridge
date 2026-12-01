@@ -1136,6 +1136,14 @@ private fun BoxIdentityAndConnectionCard(
             adaptive = adaptive,
             onCheckedChange = onToggleAutoStartOnBoot
         )
+        SettingsDivider()
+        SettingsToggleRow(
+            title = "Tự mở giao diện app khi Box khởi động",
+            subtitle = "Tự mở màn hình CarBridge lên khi Android Box vừa khởi động xong",
+            checked = state.autoLaunchUiOnBoot,
+            adaptive = adaptive,
+            onCheckedChange = { BridgeRepository.setAutoLaunchUiOnBoot(it) }
+        )
     }
 }
 

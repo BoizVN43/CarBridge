@@ -19,6 +19,13 @@ data class LaunchSpec(
 
 object MapIntentLauncher {
 
+    private val genericPlaceholders = setOf(
+        "điểm đến",
+        "điểm đến bản đồ",
+        "điểm đến waze",
+        "điểm đến vietmap"
+    )
+
     fun buildLaunchSpec(
         context: Context,
         parsed: ParsedMapLink,
@@ -114,9 +121,17 @@ object MapIntentLauncher {
                     sb.toString()
                 } else if (lat != null && lng != null) {
                     "google.navigation:q=$lat,$lng&mode=d"
-                } else if (destLabel.isNotBlank() && destLabel != "Điểm đến") {
+                } else if (
+                    parsed.sourceProvider == MapProvider.GOOGLE_MAPS &&
+                    parsed.resolvedUrl.startsWith("http", ignoreCase = true) &&
+                    (parsed.resolvedUrl.contains("cid=", ignoreCase = true) ||
+                        parsed.resolvedUrl.contains("ftid=", ignoreCase = true) ||
+                        destLabel.lowercase() in genericPlaceholders)
+                ) {
+                    parsed.resolvedUrl
+                } else if (destLabel.isNotBlank() && destLabel.lowercase() !in genericPlaceholders) {
                     "google.navigation:q=${enc(destLabel)}&mode=d"
-                } else if (parsed.resolvedUrl.startsWith("http")) {
+                } else if (parsed.resolvedUrl.startsWith("http", ignoreCase = true)) {
                     parsed.resolvedUrl
                 } else {
                     "google.navigation:q=${enc(parsed.rawInput.trim())}&mode=d"

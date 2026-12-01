@@ -467,6 +467,7 @@ class BoxServerTransport(
 
     companion object {
         fun cleanupOldReceivedFiles(context: Context, maxAgeMs: Long = 24L * 3600_000L) {
+            if (!com.carmap.bridge.data.AppPreferences.isUserUnlocked(context)) return
             runCatching {
                 val dir = File(context.cacheDir, "received_files")
                 if (!dir.exists()) return
@@ -696,7 +697,9 @@ class PhoneDiscoveryAndClient(
 
             override fun onServiceResolved(serviceInfo: NsdServiceInfo) {
                 @Suppress("DEPRECATION")
-                val host = serviceInfo.host?.hostAddress
+                val hostAddr = serviceInfo.host
+                // Only accept IPv4 addresses; IPv6 link-local (fe80::) creates duplicate ghost devices
+                val host = if (hostAddr is Inet4Address) hostAddr.hostAddress else null
                 val attrId = serviceInfo.attributes?.get("id")?.toString(Charsets.UTF_8)
                 val resolvedId = attrId ?: "nsd-${serviceInfo.serviceName}"
                 if (!host.isNullOrBlank() && resolvedId != selfInstanceIdProvider() && !LanBroadcastHelper.isLocalDeviceIp(host)) {

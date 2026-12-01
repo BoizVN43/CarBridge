@@ -70,26 +70,50 @@ class BoxReceiverService : Service() {
 
     override fun onCreate() {
         super.onCreate()
-        isRunning = true
         runCatching { BridgeRepository.init(this) }
         createNotificationChannel()
         val notification = buildNotification("Đang chờ link bản đồ từ điện thoại...")
+        var fgStarted = false
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            val fgsType = if (BlePermissionsHelper.hasAllPermissions(this)) {
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE or ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-            } else {
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+            // Android 14/15 blocks DATA_SYNC FGS from BOOT_COMPLETED; prefer CONNECTED_DEVICE or SPECIAL_USE
+            val canUseConnectedDevice = BlePermissionsHelper.hasConnectPermission(this) &&
+                BlePermissionsHelper.hasAdvertisePermission(this)
+            if (canUseConnectedDevice) {
+                fgStarted = runCatching {
+                    startForeground(NOTIF_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
+                    true
+                }.getOrDefault(false)
             }
-            runCatching {
-                startForeground(NOTIF_ID, notification, fgsType)
-            }.onFailure {
-                startForeground(NOTIF_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+            if (!fgStarted) {
+                fgStarted = runCatching {
+                    startForeground(NOTIF_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+                    true
+                }.getOrDefault(false)
+            }
+            if (!fgStarted) {
+                fgStarted = runCatching {
+                    startForeground(NOTIF_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+                    true
+                }.getOrDefault(false)
             }
         } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(NOTIF_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+            fgStarted = runCatching {
+                startForeground(NOTIF_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+                true
+            }.getOrDefault(false)
         } else {
-            startForeground(NOTIF_ID, notification)
+            fgStarted = runCatching {
+                startForeground(NOTIF_ID, notification)
+                true
+            }.getOrDefault(false)
         }
+        if (!fgStarted) {
+            isRunning = false
+            BoxWatchdogJobService.triggerImmediate(this, delayMs = 3_000L)
+            stopSelf()
+            return
+        }
+        isRunning = true
         if (BridgeRepository.state.value.autoStartOnBoot) {
             BoxWatchdogJobService.schedule(this)
         }

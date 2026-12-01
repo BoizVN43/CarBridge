@@ -448,6 +448,7 @@ class BlePhoneClient(
     private val emaRssiMap = ConcurrentHashMap<String, Double>()
     private val nearbySeenAtMap = ConcurrentHashMap<String, Long>()
     private val nearbyDistMap = ConcurrentHashMap<String, Float>()
+    private val lastEmitAtMap = ConcurrentHashMap<String, Long>()
     var isScanning: Boolean = false
         private set
 
@@ -531,6 +532,12 @@ class BlePhoneClient(
                     return
                 }
 
+                val prevEmit = lastEmitAtMap[addr] ?: 0L
+                if (now - prevEmit < 2_500L) {
+                    return
+                }
+                lastEmitAtMap[addr] = now
+
                 val svcName = result.scanRecord
                     ?.getServiceData(ParcelUuid(BleConstants.SERVICE_UUID))
                     ?.toString(Charsets.UTF_8)
@@ -584,6 +591,7 @@ class BlePhoneClient(
         }
         scanCallback = null
         scanner = null
+        lastEmitAtMap.clear()
     }
 
     @SuppressLint("MissingPermission")

@@ -9,6 +9,10 @@ import android.content.Context
 import android.util.Log
 import com.carmap.bridge.data.AppPreferences
 import com.carmap.bridge.data.BridgeRepository
+import com.carmap.bridge.util.RootHelper
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 
 /**
  * OS-persisted JobScheduler watchdog that survives reboots & ACC sleep on Car Android Boxes.
@@ -30,8 +34,19 @@ class BoxWatchdogJobService : JobService() {
                         else -> "WATCHDOG"
                     }
                     Log.i("CarBridgeWatchdog", "Restarting BoxReceiverService ($trigger)")
-                    BoxReceiverService.start(this)
-                    AppPreferences.recordBootAutoStart(this, trigger)
+                    val startOk = runCatching {
+                        BoxReceiverService.start(this)
+                        AppPreferences.recordBootAutoStart(this, trigger)
+                        true
+                    }.getOrDefault(false)
+                    if (!startOk && AppPreferences.isRootModeEnabledForBoot(this)) {
+                        val appCtx = applicationContext
+                        CoroutineScope(Dispatchers.IO).launch {
+                            if (RootHelper.startBoxServiceViaRoot(appCtx.packageName)) {
+                                AppPreferences.recordBootAutoStart(appCtx, "$trigger·Root")
+                            }
+                        }
+                    }
                 }
                 schedule(this)
             }

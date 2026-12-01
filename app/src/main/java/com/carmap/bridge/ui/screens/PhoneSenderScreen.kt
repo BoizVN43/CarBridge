@@ -596,7 +596,7 @@ private fun HeroBoxTargetCard(
                 }
 
                 val onlineKeys = state.discoveredBoxes.map { "${it.channel.name}:${it.host}:${it.port}" }.toSet()
-                val quickBoxes = (state.discoveredBoxes + state.recentBoxes)
+                val quickBoxes = (state.recentBoxes + state.discoveredBoxes)
                     .distinctBy { "${it.channel.name}:${it.host}:${it.port}" }
                     .filter { box ->
                         box.isLocalDemo ||

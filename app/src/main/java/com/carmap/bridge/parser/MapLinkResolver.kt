@@ -46,7 +46,8 @@ object MapLinkResolver {
         val trimmed = rawInput.trim()
         val extractedUrl = urlRegex.find(trimmed)?.value
         val resolvedUrl = when {
-            preResolvedUrl.isNotBlank() -> preResolvedUrl
+            preResolvedUrl.isNotBlank() && !needsRedirectExpansion(preResolvedUrl) -> preResolvedUrl
+            preResolvedUrl.isNotBlank() -> expandRedirects(preResolvedUrl)
             extractedUrl != null && needsRedirectExpansion(extractedUrl) -> expandRedirects(extractedUrl)
             else -> extractedUrl ?: trimmed
         }
@@ -65,6 +66,30 @@ object MapLinkResolver {
         return host in shortHosts || (host == "waze.com" && url.contains("/ul"))
     }
 
+    private fun hasRichDestinationUrl(url: String): Boolean {
+        if (needsRedirectExpansion(url)) return false
+        if (url.contains("consent.google.com", ignoreCase = true)) return false
+        return url.contains("!3d", ignoreCase = true) ||
+            url.contains("/maps/place/", ignoreCase = true) ||
+            url.contains("/maps/dir/", ignoreCase = true) ||
+            url.contains("destination=", ignoreCase = true) ||
+            url.contains("?q=", ignoreCase = true) ||
+            url.contains("&q=", ignoreCase = true) ||
+            url.contains("?ll=", ignoreCase = true) ||
+            url.contains("&ll=", ignoreCase = true)
+    }
+
+    private fun isUsefulOgUrl(url: String): Boolean {
+        val lower = url.lowercase(Locale.ROOT)
+        if (Regex("""^https?://(www\.)?google\.[^/]+/maps/?(\?.*)?$""").matches(lower)) {
+            return lower.contains("q=") || lower.contains("ll=") || lower.contains("cid=") || lower.contains("ftid=")
+        }
+        return hasRichDestinationUrl(url) ||
+            lower.contains("cid=") ||
+            lower.contains("ftid=") ||
+            lower.contains("!1s0x")
+    }
+
     private fun expandRedirects(startUrl: String): String {
         var current = startUrl
         repeat(6) {
@@ -73,6 +98,7 @@ object MapLinkResolver {
                 val cont = runCatching { Uri.parse(current).getQueryParameter("continue") }.getOrNull()
                 if (!cont.isNullOrBlank() && cont != current) {
                     current = cont
+                    if (hasRichDestinationUrl(current)) return current
                     return@repeat
                 }
             }
@@ -100,6 +126,7 @@ object MapLinkResolver {
                         }
                         ogUrlRegex.find(snippet)?.groupValues?.getOrNull(1)
                             ?.replace("&amp;", "&")
+                            ?.takeIf { isUsefulOgUrl(it) }
                     } else {
                         null
                     }
@@ -110,6 +137,7 @@ object MapLinkResolver {
 
             if (next.isNullOrBlank() || next == current) return current
             current = next
+            if (hasRichDestinationUrl(current)) return current
         }
         return current
     }
@@ -201,18 +229,35 @@ object MapLinkResolver {
         }
 
         // 5. Geo URI or place URL / raw coordinates
-        val coords = extractCoords(resolvedUrl) ?: extractCoords(rawInput)
+        val hasPlaceId = resolvedUrl.contains("cid=", ignoreCase = true) ||
+            resolvedUrl.contains("ftid=", ignoreCase = true) ||
+            resolvedUrl.contains("!1s0x", ignoreCase = true)
+        val exactCoords = extractExactPinCoords(resolvedUrl, uri)
+            ?: if (extractedUrl == null) extractCoords(rawInput) else null
         val placeFromPath = extractGooglePlaceName(uri)
         val queryParam = uri?.let {
             it.getQueryParameter("q") ?: it.getQueryParameter("query") ?: it.getQueryParameter("destination")
         }
         val labelInParens = queryParam?.let { parenLabelRegex.find(it)?.groupValues?.getOrNull(1)?.trim() }
         val cleanQuery = labelInParens ?: queryParam?.takeUnless { coordRegex.matches(it.trim()) }
-        val plainAddressText = if (extractedUrl == null && coords == null && !rawInput.startsWith("geo:", ignoreCase = true)) {
+        val plainAddressText = if (extractedUrl == null && exactCoords == null && !rawInput.startsWith("geo:", ignoreCase = true)) {
             rawInput.trim().takeIf { it.isNotBlank() }
         } else {
             null
         }
+        // Only fall back to viewport camera @lat,lng if we have NO pin coords, NO place name/query, and NO cid/ftid
+        val coords = exactCoords ?: if (
+            placeFromPath == null &&
+            cleanQuery == null &&
+            prefixText == null &&
+            plainAddressText == null &&
+            !hasPlaceId
+        ) {
+            extractCameraAtCoords(resolvedUrl)
+        } else {
+            null
+        }
+
         val title = listOfNotNull(prefixText, placeFromPath, cleanQuery, plainAddressText)
             .firstOrNull { it.isNotBlank() && !it.startsWith("http", ignoreCase = true) }
             ?: coords?.let { "Tọa độ ${formatCoords(it)}" }
@@ -259,7 +304,6 @@ object MapLinkResolver {
                 ?.split("|")
                 ?.mapNotNull { it.trim().takeIf(String::isNotEmpty)?.let(::toWaypoint) }
                 ?: emptyList()
-            val fallbackCoords = extractCoords(resolvedUrl)
             return ParsedMapLink(
                 rawInput = rawInput,
                 extractedUrl = extractedUrl,
@@ -270,8 +314,8 @@ object MapLinkResolver {
                 origin = originWp,
                 destination = destWp,
                 waypoints = stops,
-                primaryLat = destWp.lat ?: fallbackCoords?.first,
-                primaryLng = destWp.lng ?: fallbackCoords?.second
+                primaryLat = destWp.lat,
+                primaryLng = destWp.lng
             )
         }
 
@@ -303,7 +347,9 @@ object MapLinkResolver {
                 val origin = if (parsedStops.size >= 2) parsedStops.first() else null
                 val dest = parsedStops.last()
                 val mids = if (parsedStops.size >= 3) parsedStops.subList(1, parsedStops.size - 1) else emptyList()
-                val fallbackCoords = extractCoords(resolvedUrl)
+                val fallbackBang = bangPoints.lastOrNull()?.let { (lat, lng) ->
+                    if (isValidCoord(lat, lng)) lat!! to lng!! else null
+                }
                 return ParsedMapLink(
                     rawInput = rawInput,
                     extractedUrl = extractedUrl,
@@ -314,8 +360,8 @@ object MapLinkResolver {
                     origin = origin,
                     destination = dest,
                     waypoints = mids,
-                    primaryLat = dest.lat ?: fallbackCoords?.first,
-                    primaryLng = dest.lng ?: fallbackCoords?.second
+                    primaryLat = dest.lat ?: fallbackBang?.first,
+                    primaryLng = dest.lng ?: fallbackBang?.second
                 )
             }
         }
@@ -349,23 +395,57 @@ object MapLinkResolver {
         return null
     }
 
-    private fun extractCoords(input: String): Pair<Double, Double>? {
-        bangCoordRegex.find(input)?.let { m ->
-            val lat = m.groupValues[1].toDoubleOrNull()
-            val lng = m.groupValues[2].toDoubleOrNull()
-            if (lat != null && lng != null) return lat to lng
-        }
+    private fun isValidCoord(lat: Double?, lng: Double?): Boolean =
+        lat != null && lng != null &&
+            lat in -90.0..90.0 && lng in -180.0..180.0 &&
+            !(lat == 0.0 && lng == 0.0)
+
+    private fun extractCameraAtCoords(input: String): Pair<Double, Double>? {
         atCoordRegex.find(input)?.let { m ->
             val lat = m.groupValues[1].toDoubleOrNull()
             val lng = m.groupValues[2].toDoubleOrNull()
-            if (lat != null && lng != null) return lat to lng
+            if (isValidCoord(lat, lng)) return lat!! to lng!!
         }
+        return null
+    }
+
+    private fun extractExactPinCoords(url: String, uri: Uri?): Pair<Double, Double>? {
+        if (uri != null) {
+            for (key in listOf("destination", "daddr", "q", "query", "ll")) {
+                val param = uri.getQueryParameter(key)?.trim() ?: continue
+                coordRegex.find(param)?.let { m ->
+                    val lat = m.groupValues[1].toDoubleOrNull()
+                    val lng = m.groupValues[2].toDoubleOrNull()
+                    if (isValidCoord(lat, lng)) return lat!! to lng!!
+                }
+            }
+        }
+        bangCoordRegex.findAll(url).lastOrNull()?.let { m ->
+            val lat = m.groupValues[1].toDoubleOrNull()
+            val lng = m.groupValues[2].toDoubleOrNull()
+            if (isValidCoord(lat, lng)) return lat!! to lng!!
+        }
+        if (url.startsWith("geo:", ignoreCase = true)) {
+            coordRegex.find(url)?.let { m ->
+                val lat = m.groupValues[1].toDoubleOrNull()
+                val lng = m.groupValues[2].toDoubleOrNull()
+                if (isValidCoord(lat, lng)) return lat!! to lng!!
+            }
+        }
+        return null
+    }
+
+    private fun extractCoords(input: String): Pair<Double, Double>? {
+        bangCoordRegex.findAll(input).lastOrNull()?.let { m ->
+            val lat = m.groupValues[1].toDoubleOrNull()
+            val lng = m.groupValues[2].toDoubleOrNull()
+            if (isValidCoord(lat, lng)) return lat!! to lng!!
+        }
+        extractCameraAtCoords(input)?.let { return it }
         coordRegex.find(input)?.let { m ->
             val lat = m.groupValues[1].toDoubleOrNull()
             val lng = m.groupValues[2].toDoubleOrNull()
-            if (lat != null && lng != null && lat in -90.0..90.0 && lng in -180.0..180.0) {
-                return lat to lng
-            }
+            if (isValidCoord(lat, lng)) return lat!! to lng!!
         }
         return null
     }

@@ -40,6 +40,7 @@ data class BridgeUiState(
     val role: DeviceRole = DeviceRole.PHONE_SENDER,
     val roleConfigured: Boolean = false,
     val autoStartOnBoot: Boolean = true,
+    val autoLaunchUiOnBoot: Boolean = false,
     val lastBootStartNote: String? = null,
     val boxName: String = "Android Box Mazda CX-5",
     val pairingPin: String = "2689",
@@ -218,6 +219,11 @@ object BridgeRepository {
         persistConfig()
     }
 
+    fun setAutoLaunchUiOnBoot(enabled: Boolean) {
+        _state.update { it.copy(autoLaunchUiOnBoot = enabled) }
+        persistConfig()
+    }
+
     fun setRootDetected(detected: Boolean) {
         _state.update { it.copy(rootDetected = detected) }
     }
@@ -297,7 +303,8 @@ object BridgeRepository {
 
     fun upsertDiscoveredBox(box: DiscoveredBox) {
         if (!box.isLocalDemo && box.id == deviceInstanceId) return
-        boxLastSeenMap[boxKey(box)] = System.currentTimeMillis()
+        val now = System.currentTimeMillis()
+        boxLastSeenMap[boxKey(box)] = now
         // Fast path: if an identical box is already in state (only heartbeat timestamp or tiny RSSI jitter changed),
         // skip StateFlow emission completely to prevent unnecessary UI recompositions!
         val cur = _state.value
@@ -316,13 +323,26 @@ object BridgeRepository {
         if (existing != null && distUnchanged && cur.pairedBox != null) return
 
         val normalizedBox = box.copy(lastSeenMs = 0L)
+        val isBleRpaCandidate = normalizedBox.channel == TransportChannel.BLE && normalizedBox.id.startsWith("ble-")
         var endpointsChanged = false
         _state.update { current ->
-            val filtered = current.discoveredBoxes.filterNot {
-                (it.channel == normalizedBox.channel && it.host == normalizedBox.host && it.port == normalizedBox.port) ||
-                    (it.channel == normalizedBox.channel && it.id == normalizedBox.id && !it.isLocalDemo)
+            val filtered = current.discoveredBoxes.filterNot { old ->
+                (old.channel == normalizedBox.channel && old.host == normalizedBox.host && old.port == normalizedBox.port) ||
+                    (old.channel == normalizedBox.channel && old.id == normalizedBox.id && !old.isLocalDemo) ||
+                    // Collapse rotated BLE RPA random MACs for the same Box name once stale (>3s)
+                    (isBleRpaCandidate &&
+                        old.channel == TransportChannel.BLE &&
+                        old.id.startsWith("ble-") &&
+                        old.id != normalizedBox.id &&
+                        old.name.equals(normalizedBox.name, ignoreCase = true) &&
+                        now - (boxLastSeenMap[boxKey(old)] ?: 0L) > 3_000L)
             }
-            val updated = (filtered + normalizedBox).sortedByDescending { it.isLocalDemo }
+            val updated = (filtered + normalizedBox).sortedWith(
+                compareByDescending<DiscoveredBox> { it.isLocalDemo }
+                    .thenBy { it.channel.ordinal }
+                    .thenBy { it.name.lowercase() }
+                    .thenBy { it.host }
+            )
             val updatedPaired = when {
                 current.pairedBox == null -> {
                     when (current.connectionMode) {
@@ -332,7 +352,13 @@ object BridgeRepository {
                     }
                 }
                 current.pairedBox.id == normalizedBox.id && current.pairedBox.channel == normalizedBox.channel -> normalizedBox
-                // Auto-upgrade from BLE (or manual) to live LAN only when mode allows LAN and user hasn't forced BLE
+                current.pairedBox.channel == normalizedBox.channel && current.pairedBox.host == normalizedBox.host && current.pairedBox.port == normalizedBox.port -> normalizedBox
+                // Follow rotated BLE RPA MAC if pairedBox is BLE with the exact same Box name
+                isBleRpaCandidate &&
+                    current.pairedBox.channel == TransportChannel.BLE &&
+                    current.pairedBox.id.startsWith("ble-") &&
+                    current.pairedBox.name.equals(normalizedBox.name, ignoreCase = true) -> normalizedBox
+                // Auto-upgrade from BLE to live LAN only when mode allows LAN and user hasn't forced BLE
                 current.connectionMode == ConnectionMode.AUTO &&
                     !current.preferBleOverLan &&
                     current.pairedBox.channel == TransportChannel.BLE &&
@@ -353,7 +379,7 @@ object BridgeRepository {
             } else current.lastKnownBleAddress
 
             val nextRecent = if (updatedPaired != null && !updatedPaired.isLocalDemo && updatedPaired != current.pairedBox) {
-                mergeIntoRecentBoxes(current.recentBoxes, updatedPaired)
+                mergeIntoRecentBoxes(current.recentBoxes, updatedPaired, moveToTop = false)
             } else {
                 current.recentBoxes
             }
@@ -380,13 +406,25 @@ object BridgeRepository {
 
     private fun mergeIntoRecentBoxes(
         current: List<DiscoveredBox>,
-        box: DiscoveredBox
+        box: DiscoveredBox,
+        moveToTop: Boolean = true
     ): List<DiscoveredBox> {
         if (box.isLocalDemo || box.host == "127.0.0.1" || box.host.isBlank()) return current
         val clean = box.copy(lastSeenMs = 0L, rssiDbm = null, estimatedDistanceMeters = null)
-        return (listOf(clean) + current.filterNot {
-            it.channel == clean.channel && it.host == clean.host && it.port == clean.port
-        }).take(10)
+        val isBleRpa = clean.channel == TransportChannel.BLE && clean.id.startsWith("ble-")
+        val matchesSameDevice: (DiscoveredBox) -> Boolean = { old ->
+            (old.channel == clean.channel && old.host == clean.host && old.port == clean.port) ||
+                (isBleRpa && old.channel == TransportChannel.BLE && old.id.startsWith("ble-") && old.name.equals(clean.name, ignoreCase = true))
+        }
+        if (!moveToTop) {
+            val idx = current.indexOfFirst(matchesSameDevice)
+            if (idx >= 0) {
+                val mutable = current.toMutableList()
+                mutable[idx] = clean
+                return mutable.distinctBy { "${it.channel.name}:${it.host}:${it.port}" }.take(10)
+            }
+        }
+        return (listOf(clean) + current.filterNot(matchesSameDevice)).take(10)
     }
 
     fun pruneStaleBoxes(maxAgeMs: Long) {
@@ -402,7 +440,9 @@ object BridgeRepository {
             }
             if (kept.size == current.discoveredBoxes.size) return@update current
             val nextPaired = current.pairedBox?.let { paired ->
-                if (kept.any { it.host == paired.host && it.channel == paired.channel } ||
+                val inRecent = current.recentBoxes.any { it.host == paired.host && it.channel == paired.channel }
+                if (inRecent ||
+                    kept.any { it.host == paired.host && it.channel == paired.channel } ||
                     paired.id.startsWith("manual-") ||
                     paired.id.startsWith("qr-")
                 ) {

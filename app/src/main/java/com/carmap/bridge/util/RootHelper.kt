@@ -73,6 +73,9 @@ object RootHelper {
             append("appops set ").append(pkg).append(" SYSTEM_ALERT_WINDOW allow; ")
             append("appops set ").append(pkg).append(" RUN_IN_BACKGROUND allow; ")
             append("appops set ").append(pkg).append(" RUN_ANY_IN_BACKGROUND allow; ")
+            append("appops set ").append(pkg).append(" START_FOREGROUND allow 2>/dev/null || true; ")
+            append("appops set ").append(pkg).append(" BOOT_COMPLETED allow 2>/dev/null || true; ")
+            append("appops set ").append(pkg).append(" AUTO_REVOKE_PERMISSIONS_IF_UNUSED ignore 2>/dev/null || true; ")
             append("appops set ").append(pkg).append(" READ_CLIPBOARD_IN_BACKGROUND allow 2>/dev/null || true; ")
             append("pm grant ").append(pkg).append(" android.permission.POST_NOTIFICATIONS 2>/dev/null || true")
         }
@@ -82,6 +85,26 @@ object RootHelper {
         } else {
             false to "Lỗi áp dụng quyền Root: ${out.take(100)}"
         }
+    }
+
+    suspend fun startBoxServiceViaRoot(packageName: String): Boolean = withContext(Dispatchers.IO) {
+        if (!isRootGranted && !checkRootAccess()) return@withContext false
+        val pkg = packageName.trim()
+        val (code, out) = execSu(
+            "am start-foreground-service -n $pkg/.service.BoxReceiverService || am startservice -n $pkg/.service.BoxReceiverService",
+            5_000L
+        )
+        code == 0 && !out.contains("Error:", ignoreCase = true)
+    }
+
+    suspend fun launchMainActivityViaRoot(packageName: String): Boolean = withContext(Dispatchers.IO) {
+        if (!isRootGranted && !checkRootAccess()) return@withContext false
+        val pkg = packageName.trim()
+        val (code, out) = execSu(
+            "am start --display 0 -n $pkg/.MainActivity",
+            5_000L
+        )
+        code == 0 && !out.contains("Error:", ignoreCase = true)
     }
 
     suspend fun ensureRadiosEnabled(context: Context): Boolean = withContext(Dispatchers.IO) {

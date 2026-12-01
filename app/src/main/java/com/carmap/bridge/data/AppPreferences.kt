@@ -43,6 +43,7 @@ object AppPreferences {
     private const val KEY_ROLE = "device_role"
     private const val KEY_ROLE_CONFIGURED = "device_role_configured"
     private const val KEY_AUTO_START_ON_BOOT = "auto_start_on_boot"
+    private const val KEY_AUTO_LAUNCH_UI_ON_BOOT = "auto_launch_ui_on_boot"
     private const val KEY_LAST_BOOT_START_NOTE = "last_boot_start_note"
     private const val KEY_BOX_NAME = "box_name"
     private const val KEY_PAIRING_PIN = "pairing_pin"
@@ -109,6 +110,31 @@ object AppPreferences {
                 p.getString(KEY_ROLE, DeviceRole.PHONE_SENDER.name) == DeviceRole.CAR_BOX_RECEIVER.name &&
                 p.getBoolean(KEY_AUTO_START_ON_BOOT, true)
         }.getOrDefault(false)
+    }
+
+    fun shouldAutoLaunchUiOnBoot(context: Context): Boolean {
+        val dp = runCatching { bootPrefs(context) }.getOrNull()
+        if (dp != null && dp.contains(KEY_AUTO_LAUNCH_UI_ON_BOOT)) {
+            return dp.getBoolean(KEY_ROLE_CONFIGURED, false) &&
+                dp.getString(KEY_ROLE, DeviceRole.PHONE_SENDER.name) == DeviceRole.CAR_BOX_RECEIVER.name &&
+                dp.getBoolean(KEY_AUTO_LAUNCH_UI_ON_BOOT, false)
+        }
+        if (!isUserUnlocked(context)) return false
+        return runCatching {
+            val p = prefs(context)
+            p.getBoolean(KEY_ROLE_CONFIGURED, false) &&
+                p.getString(KEY_ROLE, DeviceRole.PHONE_SENDER.name) == DeviceRole.CAR_BOX_RECEIVER.name &&
+                p.getBoolean(KEY_AUTO_LAUNCH_UI_ON_BOOT, false)
+        }.getOrDefault(false)
+    }
+
+    fun isRootModeEnabledForBoot(context: Context): Boolean {
+        val dp = runCatching { bootPrefs(context) }.getOrNull()
+        if (dp != null && dp.contains(KEY_ROOT_MODE_ENABLED)) {
+            return dp.getBoolean(KEY_ROOT_MODE_ENABLED, false)
+        }
+        if (!isUserUnlocked(context)) return false
+        return runCatching { prefs(context).getBoolean(KEY_ROOT_MODE_ENABLED, false) }.getOrDefault(false)
     }
 
     fun shouldAutoConnectOnPhone(context: Context): Boolean {
@@ -234,6 +260,7 @@ object AppPreferences {
             role = role,
             roleConfigured = p.getBoolean(KEY_ROLE_CONFIGURED, false),
             autoStartOnBoot = p.getBoolean(KEY_AUTO_START_ON_BOOT, true),
+            autoLaunchUiOnBoot = p.getBoolean(KEY_AUTO_LAUNCH_UI_ON_BOOT, false),
             lastBootStartNote = lastBootNote,
             autoConnectOnCarBt = p.getBoolean(KEY_AUTO_CONNECT_PHONE, true),
             lastAutoConnectNote = lastAutoConnectNote,
@@ -271,6 +298,7 @@ object AppPreferences {
         editor.putString(KEY_ROLE, state.role.name)
         editor.putBoolean(KEY_ROLE_CONFIGURED, state.roleConfigured)
         editor.putBoolean(KEY_AUTO_START_ON_BOOT, state.autoStartOnBoot)
+        editor.putBoolean(KEY_AUTO_LAUNCH_UI_ON_BOOT, state.autoLaunchUiOnBoot)
         editor.putString(KEY_BOX_NAME, state.boxName)
         editor.putString(KEY_PAIRING_PIN, state.pairingPin)
         editor.putString(KEY_CONNECTION_MODE, state.connectionMode.name)
