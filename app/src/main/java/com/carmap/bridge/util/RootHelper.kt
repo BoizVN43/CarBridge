@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
+import android.provider.Settings
 import com.carmap.bridge.launcher.LaunchSpec
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -25,7 +26,11 @@ object RootHelper {
     private fun shQuote(value: String): String =
         "'" + value.replace("'", "'\\''") + "'"
 
-    private fun execSu(command: String, timeoutMs: Long = 6_000L): Pair<Int, String> {
+    private fun execSu(
+        command: String,
+        timeoutMs: Long = 6_000L,
+        lineFilter: ((String) -> Boolean)? = null
+    ): Pair<Int, String> {
         return try {
             val process = ProcessBuilder("su", "-c", command)
                 .redirectErrorStream(true)
@@ -35,6 +40,7 @@ object RootHelper {
                 runCatching {
                     process.inputStream.bufferedReader().useLines { lines ->
                         lines.forEach { line ->
+                            if (lineFilter != null && !lineFilter(line)) return@forEach
                             if (outBuilder.length < 32_768) {
                                 outBuilder.append(line).append('\n')
                             }
@@ -67,23 +73,28 @@ object RootHelper {
         if (!isRootGranted && !checkRootAccess()) {
             return@withContext false to "Box chưa cấp quyền Root (su)"
         }
-        val pkg = packageName.trim()
-        val cmd = buildString {
-            append("dumpsys deviceidle whitelist +").append(pkg).append("; ")
-            append("appops set ").append(pkg).append(" SYSTEM_ALERT_WINDOW allow; ")
-            append("appops set ").append(pkg).append(" RUN_IN_BACKGROUND allow; ")
-            append("appops set ").append(pkg).append(" RUN_ANY_IN_BACKGROUND allow; ")
-            append("appops set ").append(pkg).append(" START_FOREGROUND allow 2>/dev/null || true; ")
-            append("appops set ").append(pkg).append(" BOOT_COMPLETED allow 2>/dev/null || true; ")
-            append("appops set ").append(pkg).append(" AUTO_REVOKE_PERMISSIONS_IF_UNUSED ignore 2>/dev/null || true; ")
-            append("appops set ").append(pkg).append(" READ_CLIPBOARD_IN_BACKGROUND allow 2>/dev/null || true; ")
-            append("pm grant ").append(pkg).append(" android.permission.POST_NOTIFICATIONS 2>/dev/null || true")
+        val pkg = shQuote(packageName.trim())
+        val coreCmd = buildString {
+            append("dumpsys deviceidle whitelist +").append(pkg).append(" && ")
+            append("appops set ").append(pkg).append(" SYSTEM_ALERT_WINDOW allow && ")
+            append("appops set ").append(pkg).append(" RUN_IN_BACKGROUND allow && ")
+            append("appops set ").append(pkg).append(" RUN_ANY_IN_BACKGROUND allow")
         }
-        val (code, out) = execSu(cmd, 8_000L)
-        if (code == 0 || out.contains("Added") || out.isBlank()) {
+        val (code, out) = execSu(coreCmd, 8_000L)
+
+        val optionalCmd = buildString {
+            append("appops set ").append(pkg).append(" START_FOREGROUND allow 2>/dev/null; ")
+            append("appops set ").append(pkg).append(" BOOT_COMPLETED allow 2>/dev/null; ")
+            append("appops set ").append(pkg).append(" AUTO_REVOKE_PERMISSIONS_IF_UNUSED ignore 2>/dev/null; ")
+            append("appops set ").append(pkg).append(" READ_CLIPBOARD_IN_BACKGROUND allow 2>/dev/null; ")
+            append("pm grant ").append(pkg).append(" android.permission.POST_NOTIFICATIONS 2>/dev/null")
+        }
+        execSu(optionalCmd, 5_000L)
+
+        if (code == 0 && !out.contains("Error", ignoreCase = true) && !out.contains("Exception", ignoreCase = true)) {
             true to "Đã cấp toàn bộ quyền nền, Overlay & Clipboard qua Root"
         } else {
-            false to "Lỗi áp dụng quyền Root: ${out.take(100)}"
+            false to "Lỗi áp dụng quyền Root: ${out.ifBlank { "exit=$code" }.take(100)}"
         }
     }
 
@@ -109,12 +120,13 @@ object RootHelper {
 
     suspend fun ensureRadiosEnabled(context: Context): Boolean = withContext(Dispatchers.IO) {
         if (!isRootGranted && !checkRootAccess()) return@withContext false
-        val isHotspotOn = runCatching {
-            val wm = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? android.net.wifi.WifiManager
-            val method = wm?.javaClass?.getDeclaredMethod("isWifiApEnabled")
-            method?.isAccessible = true
-            (method?.invoke(wm) as? Boolean) == true
-        }.getOrDefault(false)
+        val (_, apCheck) = execSu(
+            "dumpsys wifi | grep -iE 'curState=Started|WifiApState.*ENABLED|SoftApManager.*STARTED' || ip link show ap0 2>/dev/null || ip link show wlan1 2>/dev/null",
+            3_000L
+        )
+        val isHotspotOn = apCheck.contains("Started", ignoreCase = true) ||
+            apCheck.contains("ENABLED", ignoreCase = true) ||
+            apCheck.contains("state UP", ignoreCase = true)
         val cmd = if (isHotspotOn) {
             "svc bluetooth enable"
         } else {
@@ -128,25 +140,24 @@ object RootHelper {
         if (!apkFile.exists()) return@withContext false to "Không tìm thấy tệp APK"
         if (!isRootGranted && !checkRootAccess()) return@withContext false to "Chưa có quyền Root"
 
-        val tmpPath = "/data/local/tmp/carbridge_silent_install.apk"
-        try {
-            val installCmd = "cp ${shQuote(apkFile.absolutePath)} $tmpPath && chmod 644 $tmpPath && pm install -r -d $tmpPath"
-            val (code, out) = execSu(installCmd, 30_000L)
-            if (code == 0 && out.contains("Success", ignoreCase = true)) {
-                true to "Đã cài ngầm ${apkFile.name}"
-            } else {
-                false to (out.lines().lastOrNull()?.take(120) ?: "Lỗi pm install ($code)")
-            }
-        } finally {
-            execSu("rm -f $tmpPath", 2_000L)
+        val tmpPath = "/data/local/tmp/carbridge_${System.currentTimeMillis()}.apk"
+        val installCmd = "cp ${shQuote(apkFile.absolutePath)} $tmpPath && chmod 644 $tmpPath && (pm install -r $tmpPath; rc=\$?; rm -f $tmpPath; exit \$rc)"
+        val (code, out) = execSu(installCmd, 45_000L)
+        if (code == 0 && out.contains("Success", ignoreCase = true)) {
+            true to "Đã cài ngầm ${apkFile.name}"
+        } else {
+            false to (out.lines().lastOrNull()?.take(120) ?: "Lỗi pm install ($code)")
         }
     }
 
     suspend fun inspectWindowState(): WindowSnapshot = withContext(Dispatchers.IO) {
-        val (_, activities) = execSu(
-            "dumpsys activity activities | grep -E 'Display #|topResumedActivity|mResumedActivity|ResumedActivity|windowingMode='",
-            3_500L
-        )
+        val (_, activities) = execSu("dumpsys activity activities", 3_500L) { line ->
+            line.contains("Display #") ||
+                line.contains("topResumedActivity", ignoreCase = true) ||
+                line.contains("mResumedActivity", ignoreCase = true) ||
+                line.contains("ResumedActivity", ignoreCase = true) ||
+                line.contains("windowingMode=", ignoreCase = true)
+        }
 
         val pkgRegex = Regex("""([a-zA-Z0-9_]+(?:\.[a-zA-Z0-9_]+)+)/""")
         val visiblePkgs = linkedSetOf<String>()
@@ -207,17 +218,23 @@ object RootHelper {
         val quotedUri = shQuote(spec.intentUri)
         val quotedPkg = shQuote(pkg)
 
+        val canStartDirectly = Build.VERSION.SDK_INT < Build.VERSION_CODES.Q || Settings.canDrawOverlays(context)
+
         // Case 1: Box is already in Split-Screen mode -> NEVER collapse split-screen!
         if (win.isInMultiWindow) {
             return@withContext if (pkg in win.visiblePackages) {
-                val intentOk = runCatching {
-                    val intent = Intent(Intent.ACTION_VIEW, Uri.parse(spec.intentUri)).apply {
-                        setPackage(pkg)
-                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-                    }
-                    context.startActivity(intent)
-                    true
-                }.getOrDefault(false)
+                val intentOk = if (canStartDirectly) {
+                    runCatching {
+                        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(spec.intentUri)).apply {
+                            setPackage(pkg)
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                        }
+                        context.startActivity(intent)
+                        true
+                    }.getOrDefault(false)
+                } else {
+                    false
+                }
                 if (intentOk) {
                     true to "Đã cập nhật dẫn đường trong màn hình chia đôi"
                 } else {
@@ -260,15 +277,19 @@ object RootHelper {
             }
         }
 
-        // Case 3: Standard launch (prefer non-destructive startActivity first, fallback to Root --display 0)
-        val directOk = runCatching {
-            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(spec.intentUri)).apply {
-                setPackage(pkg)
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-            }
-            context.startActivity(intent)
-            true
-        }.getOrDefault(false)
+        // Case 3: Standard launch (prefer non-destructive startActivity first if allowed, fallback to Root --display 0)
+        val directOk = if (canStartDirectly) {
+            runCatching {
+                val intent = Intent(Intent.ACTION_VIEW, Uri.parse(spec.intentUri)).apply {
+                    setPackage(pkg)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                }
+                context.startActivity(intent)
+                true
+            }.getOrDefault(false)
+        } else {
+            false
+        }
         if (directOk) {
             return@withContext true to "Đã mở bản đồ (Root Mode)"
         }

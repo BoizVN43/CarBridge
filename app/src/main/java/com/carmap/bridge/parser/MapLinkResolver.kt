@@ -30,7 +30,7 @@ object MapLinkResolver {
     )
 
     private val ogUrlRegex = Regex(
-        """<meta\s+(?:property|name)=["']og:url["']\s+content=["']([^"']+)["']""",
+        """<meta\s+(?:[^>]*?(?:property|name)=["']og:url["'][^>]*?content=["']([^"']+)["']|[^>]*?content=["']([^"']+)["'][^>]*?(?:property|name)=["']og:url["'])""",
         RegexOption.IGNORE_CASE
     )
     private val parenLabelRegex = Regex("""-?\d{1,2}\.\d+\s*,\s*-?\d{1,3}\.\d+\s*\(([^)]+)\)""")
@@ -44,7 +44,7 @@ object MapLinkResolver {
 
     suspend fun resolveAndParse(rawInput: String, preResolvedUrl: String = ""): ParsedMapLink = withContext(Dispatchers.IO) {
         val trimmed = rawInput.trim()
-        val extractedUrl = urlRegex.find(trimmed)?.value
+        val extractedUrl = urlRegex.find(trimmed)?.value?.trimEnd('.', ',', ';', ')')
         val resolvedUrl = when {
             preResolvedUrl.isNotBlank() && !needsRedirectExpansion(preResolvedUrl) -> preResolvedUrl
             preResolvedUrl.isNotBlank() -> expandRedirects(preResolvedUrl)
@@ -57,13 +57,13 @@ object MapLinkResolver {
 
     fun parseImmediate(rawInput: String): ParsedMapLink {
         val trimmed = rawInput.trim()
-        val extractedUrl = urlRegex.find(trimmed)?.value
+        val extractedUrl = urlRegex.find(trimmed)?.value?.trimEnd('.', ',', ';', ')')
         return parseResolved(trimmed, extractedUrl, extractedUrl ?: trimmed)
     }
 
     fun needsRedirectExpansion(url: String): Boolean {
         val host = runCatching { Uri.parse(url).host?.lowercase(Locale.ROOT) }.getOrNull() ?: return false
-        return host in shortHosts || (host == "waze.com" && url.contains("/ul"))
+        return host in shortHosts
     }
 
     private fun hasRichDestinationUrl(url: String): Boolean {
@@ -118,14 +118,15 @@ object MapLinkResolver {
                     val location = conn.getHeaderField("Location")
                     if (code in 300..399 && !location.isNullOrBlank()) {
                         URL(URL(current), location).toString()
-                    } else if (code == 200) {
+                    } else if (code == 200 && conn.contentType?.contains("text/html", ignoreCase = true) == true) {
                         val snippet = conn.inputStream.bufferedReader().use { r ->
                             val buf = CharArray(16384)
                             val read = r.read(buf)
                             if (read > 0) String(buf, 0, read) else ""
                         }
-                        ogUrlRegex.find(snippet)?.groupValues?.getOrNull(1)
-                            ?.replace("&amp;", "&")
+                        ogUrlRegex.find(snippet)?.let { m ->
+                            m.groupValues[1].ifBlank { m.groupValues[2] }
+                        }?.replace("&amp;", "&")
                             ?.takeIf { isUsefulOgUrl(it) }
                     } else {
                         null
@@ -335,9 +336,13 @@ object MapLinkResolver {
             }.toList()
 
             if (rawStops.isNotEmpty()) {
+                val bangOffset = if (
+                    rawStops.firstOrNull()?.let { it == "Current Location" || it == "Vị trí của bạn" } == true &&
+                    bangPoints.size == rawStops.size - 1
+                ) -1 else 0
                 val parsedStops = rawStops.mapIndexed { idx, label ->
                     val segCoords = extractCoords(label)
-                    val bang = bangPoints.getOrNull(idx)
+                    val bang = bangPoints.getOrNull(idx + bangOffset)
                     MapWaypoint(
                         label = if (label == "Current Location" || label == "Vị trí của bạn") "Vị trí hiện tại" else label,
                         lat = segCoords?.first ?: bang?.first,

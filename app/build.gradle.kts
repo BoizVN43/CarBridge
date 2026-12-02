@@ -12,8 +12,8 @@ android {
         applicationId = "com.carmap.bridge"
         minSdk = 26
         targetSdk = 35
-        versionCode = 19
-        versionName = "1.6.3"
+        versionCode = 20
+        versionName = "1.6.4"
 
         ndk {
             abiFilters += "arm64-v8a"
@@ -22,7 +22,12 @@ android {
 
     buildTypes {
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro"
+            )
         }
     }
 

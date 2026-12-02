@@ -1,7 +1,11 @@
 package com.carmap.bridge.ui.components
 
 import android.Manifest
+import android.app.Activity
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
+import android.provider.Settings
 import android.view.ViewGroup
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -70,7 +74,10 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.carmap.bridge.util.PairingCodeHelper
 import com.carmap.bridge.util.ParsedPairingCode
@@ -100,6 +107,7 @@ fun QrCameraScannerDialog(
                 PackageManager.PERMISSION_GRANTED
         )
     }
+    var permRequested by remember { mutableStateOf(false) }
     var torchEnabled by remember { mutableStateOf(false) }
     var cameraRef by remember { mutableStateOf<Camera?>(null) }
     var statusHint by remember { mutableStateOf("Đưa mã QR trên màn hình Android Box vào khung") }
@@ -108,7 +116,19 @@ fun QrCameraScannerDialog(
     val permLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
+        permRequested = true
         hasCameraPerm = granted
+    }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                hasCameraPerm = ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
+                    PackageManager.PERMISSION_GRANTED
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     LaunchedEffect(Unit) {
@@ -186,13 +206,17 @@ fun QrCameraScannerDialog(
                                         val parsed = PairingCodeHelper.parsePairingUri(text)
                                         if (parsed != null && handled.compareAndSet(false, true)) {
                                             previewView.post {
-                                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                                onScanned(parsed)
-                                                onDismiss()
+                                                if (!disposed.get()) {
+                                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                    onScanned(parsed)
+                                                    onDismiss()
+                                                }
                                             }
                                         } else {
                                             previewView.post {
-                                                statusHint = "Mã QR không phải của CarBridge, hãy quét mã trên Box"
+                                                if (!disposed.get()) {
+                                                    statusHint = "Mã QR không phải của CarBridge, hãy quét mã trên Box"
+                                                }
                                             }
                                         }
                                     }
@@ -241,7 +265,23 @@ fun QrCameraScannerDialog(
                         textAlign = TextAlign.Center
                     )
                     Button(
-                        onClick = { permLauncher.launch(Manifest.permission.CAMERA) },
+                        onClick = {
+                            val permanentlyDenied = permRequested && (context as? Activity)?.let { act ->
+                                !ActivityCompat.shouldShowRequestPermissionRationale(act, Manifest.permission.CAMERA)
+                            } == true
+                            if (permanentlyDenied) {
+                                runCatching {
+                                    context.startActivity(
+                                        Intent(
+                                            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                            Uri.parse("package:${context.packageName}")
+                                        ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                    )
+                                }
+                            } else {
+                                permLauncher.launch(Manifest.permission.CAMERA)
+                            }
+                        },
                         colors = ButtonDefaults.buttonColors(
                             containerColor = Color(0xFF10B981),
                             contentColor = Color(0xFF042116)

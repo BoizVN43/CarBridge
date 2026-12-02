@@ -44,7 +44,8 @@ object PairingCodeHelper {
         val uri = runCatching { Uri.parse(token) }.getOrNull() ?: return null
         val host = uri.getQueryParameter("host")?.trim().orEmpty()
         if (host.isBlank()) return null
-        val port = uri.getQueryParameter("port")?.toIntOrNull() ?: BoxNetworkConstants.TCP_PORT
+        val port = uri.getQueryParameter("port")?.toIntOrNull()?.takeIf { it in 1..65535 }
+            ?: BoxNetworkConstants.TCP_PORT
         val name = uri.getQueryParameter("name")?.trim().orEmpty().ifBlank { "Android Box ($host)" }
         val id = uri.getQueryParameter("id")?.trim().orEmpty().ifBlank { "qr-$host" }
         val pin = uri.getQueryParameter("pin")?.trim().orEmpty()

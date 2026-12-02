@@ -6,14 +6,24 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
+import android.widget.Toast
 import androidx.core.content.FileProvider
 import androidx.core.content.pm.PackageInfoCompat
 import com.carmap.bridge.data.AppPreferences
+import com.carmap.bridge.data.BridgeRepository
+import com.carmap.bridge.model.DeviceRole
 import com.carmap.bridge.util.CarBridgeNotifier
+import com.carmap.bridge.util.RootHelper
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
@@ -78,6 +88,7 @@ object AppUpdater {
     private val _availableUpdate = MutableStateFlow<RemoteReleaseInfo?>(null)
     val availableUpdate: StateFlow<RemoteReleaseInfo?> = _availableUpdate.asStateFlow()
 
+    private val updaterScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val checkInProgress = AtomicBoolean(false)
     private val downloadInProgress = AtomicBoolean(false)
 
@@ -296,19 +307,22 @@ object AppUpdater {
         val publishedAt = obj.optString("published_at").trim().take(10)
         val assets = obj.optJSONArray("assets") ?: return null
 
-        var bestUrl = ""
-        var bestName = "carbridge-update.apk"
-        var bestSize = 0L
-        for (i in 0 until assets.length()) {
-            val asset = assets.optJSONObject(i) ?: continue
-            val name = asset.optString("name")
-            if (name.endsWith(".apk", ignoreCase = true)) {
-                bestUrl = asset.optString("browser_download_url")
-                bestName = name
-                bestSize = asset.optLong("size", 0L)
-                break
-            }
-        }
+        val apkAssets = (0 until assets.length())
+            .mapNotNull { assets.optJSONObject(it) }
+            .filter { it.optString("name").endsWith(".apk", ignoreCase = true) }
+        if (apkAssets.isEmpty()) return null
+
+        val abis = Build.SUPPORTED_ABIS.orEmpty().map { it.lowercase(Locale.ROOT) }
+        val chosen = apkAssets.firstOrNull { asset ->
+            val lowerName = asset.optString("name").lowercase(Locale.ROOT)
+            abis.any { abi -> lowerName.contains(abi) }
+        } ?: apkAssets.firstOrNull { asset ->
+            asset.optString("name").contains("universal", ignoreCase = true)
+        } ?: apkAssets.first()
+
+        val bestUrl = chosen.optString("browser_download_url")
+        val bestName = chosen.optString("name").ifBlank { "carbridge-update.apk" }
+        val bestSize = chosen.optLong("size", 0L)
         if (bestUrl.isBlank()) return null
 
         val cleanVersion = tagName.removePrefix("v").removePrefix("V")
@@ -340,8 +354,16 @@ object AppUpdater {
     }
 
     private fun compareSemVer(a: String, b: String): Int {
-        val pa = a.removePrefix("v").removePrefix("V").split(".").map { it.filter(Char::isDigit).toIntOrNull() ?: 0 }
-        val pb = b.removePrefix("v").removePrefix("V").split(".").map { it.filter(Char::isDigit).toIntOrNull() ?: 0 }
+        fun parseParts(ver: String): List<Int> = ver
+            .removePrefix("v")
+            .removePrefix("V")
+            .substringBefore("-")
+            .substringBefore("+")
+            .split(".")
+            .map { it.filter(Char::isDigit).toIntOrNull() ?: 0 }
+
+        val pa = parseParts(a)
+        val pb = parseParts(b)
         val len = maxOf(pa.size, pb.size)
         for (i in 0 until len) {
             val va = pa.getOrElse(i) { 0 }
@@ -349,6 +371,41 @@ object AppUpdater {
             if (va != vb) return va.compareTo(vb)
         }
         return 0
+    }
+
+    fun startDownloadAndInstall(
+        context: Context,
+        release: RemoteReleaseInfo,
+        onNeedInstallPermission: () -> Unit = {}
+    ) {
+        val appCtx = context.applicationContext
+        updaterScope.launch {
+            val file = downloadUpdate(appCtx, release) ?: return@launch
+            val st = BridgeRepository.state.value
+            val silentOk = if (st.role == DeviceRole.CAR_BOX_RECEIVER &&
+                st.rootModeEnabled &&
+                st.rootSilentInstall &&
+                RootHelper.isRootGranted
+            ) {
+                withContext(Dispatchers.Main.immediate) {
+                    Toast.makeText(appCtx, "Đang cài đè im lặng qua Root...", Toast.LENGTH_SHORT).show()
+                }
+                val (ok, _) = RootHelper.silentInstallApk(file)
+                ok
+            } else {
+                false
+            }
+            if (!silentOk) {
+                val launched = withContext(Dispatchers.Main.immediate) {
+                    launchApkInstaller(appCtx, file)
+                }
+                if (!launched) {
+                    withContext(Dispatchers.Main.immediate) {
+                        onNeedInstallPermission()
+                    }
+                }
+            }
+        }
     }
 
     suspend fun downloadUpdate(context: Context, release: RemoteReleaseInfo): File? = withContext(Dispatchers.IO) {
@@ -377,6 +434,7 @@ object AppUpdater {
                 partFile.outputStream().buffered(32 * 1024).use { output ->
                     val buf = ByteArray(32 * 1024)
                     while (true) {
+                        currentCoroutineContext().ensureActive()
                         val read = input.read(buf)
                         if (read <= 0) break
                         output.write(buf, 0, read)
@@ -404,6 +462,9 @@ object AppUpdater {
 
             _state.value = OtaUpdateState.ReadyToInstall(release, finalFile)
             finalFile
+        } catch (e: CancellationException) {
+            partFile.delete()
+            throw e
         } catch (e: Exception) {
             partFile.delete()
             _state.value = OtaUpdateState.Error("Lỗi tải bản cập nhật: ${e.localizedMessage ?: "không rõ"}")
@@ -491,6 +552,9 @@ object AppUpdater {
     ): HttpURLConnection {
         var currentUrl = urlString
         for (attempt in 0 until MAX_REDIRECTS) {
+            if (!currentUrl.startsWith("https://", ignoreCase = true)) {
+                throw IllegalStateException("Từ chối URL không dùng HTTPS an toàn")
+            }
             val conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
                 instanceFollowRedirects = false
                 connectTimeout = 15_000
@@ -507,7 +571,11 @@ object AppUpdater {
                 val loc = conn.getHeaderField("Location")
                 conn.disconnect()
                 if (loc.isNullOrBlank()) throw IllegalStateException("Redirect thiếu Location (HTTP $code)")
-                currentUrl = URL(URL(currentUrl), loc).toString()
+                val resolved = URL(URL(currentUrl), loc).toString()
+                if (!resolved.startsWith("https://", ignoreCase = true)) {
+                    throw IllegalStateException("Từ chối chuyển hướng sang kết nối không bảo mật")
+                }
+                currentUrl = resolved
             } else {
                 return conn
             }

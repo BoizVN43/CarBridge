@@ -25,6 +25,7 @@ import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
 import android.os.SystemClock
+import android.webkit.MimeTypeMap
 import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import androidx.core.content.FileProvider
@@ -181,7 +182,7 @@ class BoxReceiverService : Service() {
                     ble.start()
                 }
                 if (curMode.allowsLan) {
-                    lan.sendImmediateBeaconBurst()
+                    lan.sendImmediateBeaconBurst(reRegisterNsd = false)
                 }
             }
         }
@@ -278,11 +279,15 @@ class BoxReceiverService : Service() {
                 .build()
             val cb = object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) {
-                    lanTransport?.sendImmediateBeaconBurst()
+                    if (BridgeRepository.state.value.connectionMode.allowsLan) {
+                        lanTransport?.sendImmediateBeaconBurst()
+                    }
                 }
 
                 override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
-                    lanTransport?.sendImmediateBeaconBurst()
+                    if (BridgeRepository.state.value.connectionMode.allowsLan) {
+                        lanTransport?.sendImmediateBeaconBurst()
+                    }
                 }
             }
             wifiNetworkCallback = cb
@@ -301,13 +306,13 @@ class BoxReceiverService : Service() {
                 } else {
                     lanTransport?.stop()
                 }
+                if (mode.allowsBle && st.bleEnabled) {
+                    bleTransport?.start()
+                } else {
+                    bleTransport?.stop()
+                }
+                updateNotificationStatus()
             }
-            if (mode.allowsBle && st.bleEnabled) {
-                bleTransport?.start()
-            } else {
-                bleTransport?.stop()
-            }
-            updateNotificationStatus()
         }
         return START_STICKY
     }
@@ -572,43 +577,73 @@ class BoxReceiverService : Service() {
         val isApk = fileName.endsWith(".apk", ignoreCase = true) ||
             mimeType.contains("android.package-archive", ignoreCase = true)
         acquireBriefWakeLock()
-        val silentInstalled = if (isApk &&
+        val useRootSilentInstall = isApk &&
             state.pairingPin.isNotBlank() &&
             state.rootModeEnabled &&
             state.rootSilentInstall &&
             RootHelper.isRootGranted
-        ) {
-            val (ok, _) = RootHelper.silentInstallApk(file)
-            ok
-        } else {
-            false
-        }
-        val opened = if (silentInstalled) {
-            withContext(Dispatchers.Main.immediate) {
-                Toast.makeText(this@BoxReceiverService, "CarBridge Root: Đã cài ngầm $fileName", Toast.LENGTH_LONG).show()
-            }
-            true
-        } else {
-            withContext(Dispatchers.Main.immediate) {
-                if (isApk) {
-                    Toast.makeText(this@BoxReceiverService, "CarBridge: Đã nhận APK $fileName", Toast.LENGTH_LONG).show()
-                    AppUpdater.launchApkInstaller(this@BoxReceiverService, file)
-                } else {
-                    runCatching {
-                        val uri = FileProvider.getUriForFile(
-                            this@BoxReceiverService,
-                            "${packageName}.fileprovider",
-                            file
-                        )
-                        val intent = Intent(Intent.ACTION_VIEW).apply {
-                            setDataAndType(uri, mimeType.ifBlank { "image/*" })
-                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
-                        }
-                        startActivity(intent)
-                        Toast.makeText(this@BoxReceiverService, "CarBridge: Đã nhận tệp $fileName", Toast.LENGTH_SHORT).show()
-                        true
-                    }.getOrDefault(false)
+
+        if (useRootSilentInstall) {
+            serviceScope.launch(Dispatchers.IO) {
+                val (ok, msg) = RootHelper.silentInstallApk(file)
+                withContext(Dispatchers.Main.immediate) {
+                    Toast.makeText(
+                        this@BoxReceiverService,
+                        if (ok) "CarBridge Root: Đã cài ngầm $fileName" else "Cài ngầm thất bại: $msg",
+                        Toast.LENGTH_LONG
+                    ).show()
                 }
+                BridgeRepository.setStatusBanner(
+                    if (ok) "Đã cài ngầm $fileName qua Root" else "Cài APK $fileName thất bại: $msg"
+                )
+            }
+            val parsed = ParsedMapLink(
+                rawInput = file.absolutePath,
+                extractedUrl = null,
+                resolvedUrl = file.absolutePath,
+                sourceProvider = MapProvider.UNKNOWN,
+                kind = LinkKind.FILE,
+                title = "APK: $fileName"
+            )
+            BridgeRepository.recordTransfer(
+                direction = "NHẬN TỆP",
+                peerName = remoteIp,
+                parsed = parsed,
+                targetProvider = MapProvider.UNKNOWN,
+                intentUri = file.absolutePath,
+                transportUsed = "LAN Siêu tốc",
+                status = "Đang cài đặt APK im lặng qua Root..."
+            )
+            BridgeRepository.setStatusBanner("Box đang cài ngầm APK: $fileName")
+            noteReceivedItem(fileName)
+            return true to "Box đang cài đặt ngầm $fileName qua Root..."
+        }
+
+        val resolvedMime = if (mimeType.isBlank() || mimeType.equals("application/octet-stream", ignoreCase = true)) {
+            val ext = file.extension.lowercase()
+            MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "*/*"
+        } else {
+            mimeType
+        }
+        val opened = withContext(Dispatchers.Main.immediate) {
+            if (isApk) {
+                Toast.makeText(this@BoxReceiverService, "CarBridge: Đã nhận APK $fileName", Toast.LENGTH_LONG).show()
+                AppUpdater.launchApkInstaller(this@BoxReceiverService, file)
+            } else {
+                runCatching {
+                    val uri = FileProvider.getUriForFile(
+                        this@BoxReceiverService,
+                        "${packageName}.fileprovider",
+                        file
+                    )
+                    val intent = Intent(Intent.ACTION_VIEW).apply {
+                        setDataAndType(uri, resolvedMime)
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    startActivity(intent)
+                    Toast.makeText(this@BoxReceiverService, "CarBridge: Đã nhận tệp $fileName", Toast.LENGTH_SHORT).show()
+                    true
+                }.getOrDefault(false)
             }
         }
 
@@ -628,11 +663,7 @@ class BoxReceiverService : Service() {
             intentUri = file.absolutePath,
             transportUsed = "LAN Siêu tốc",
             status = if (isApk) {
-                when {
-                    silentInstalled -> "Đã cài đặt APK im lặng qua Root"
-                    opened -> "Đang mở cài đặt APK"
-                    else -> "Đã nhận APK (cần cấp quyền cài nguồn lạ)"
-                }
+                if (opened) "Đang mở cài đặt APK" else "Đã nhận APK (cần cấp quyền cài nguồn lạ)"
             } else {
                 if (opened) "Đã mở tệp trên Box" else "Đã lưu trên Box"
             }
@@ -666,12 +697,11 @@ class BoxReceiverService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
-    @Suppress("DEPRECATION")
     private fun acquireBriefWakeLock() {
         runCatching {
             val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
             val wl = pm.newWakeLock(
-                PowerManager.SCREEN_DIM_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP,
+                PowerManager.PARTIAL_WAKE_LOCK,
                 "CarBridge:NavWake"
             )
             wl.acquire(4000L)
@@ -720,7 +750,7 @@ class BoxReceiverService : Service() {
             PendingIntent.FLAG_IMMUTABLE
         )
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(R.drawable.ic_car_map)
+            .setSmallIcon(R.drawable.ic_stat_car_map)
             .setContentTitle("Android Box đang lắng nghe")
             .setContentText(text)
             .setOngoing(true)
@@ -744,11 +774,11 @@ class BoxReceiverService : Service() {
         }
 
         fun refreshTransport(context: Context) {
-            if (!BridgeRepository.state.value.boxServiceRunning) return
+            if (!isRunning || !BridgeRepository.state.value.boxServiceRunning) return
             val intent = Intent(context, BoxReceiverService::class.java).apply {
                 action = ACTION_REFRESH_TRANSPORT
             }
-            context.startService(intent)
+            runCatching { context.startService(intent) }
         }
 
         fun refreshBle(context: Context) {

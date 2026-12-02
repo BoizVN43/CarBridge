@@ -77,6 +77,10 @@ object CarBridgeConnectionManager {
     @Volatile
     private var lastBgAutoConnectMs = 0L
     private val activeConnectedBoxId = AtomicReference<String?>(null)
+    @Volatile
+    private var lastNotifiedBoxKey: String? = null
+    @Volatile
+    private var lastNotifiedAtMs: Long = 0L
 
     fun init(context: Context) {
         if (!AppPreferences.isUserUnlocked(context)) return
@@ -150,8 +154,12 @@ object CarBridgeConnectionManager {
         if (box.isLocalDemo) return
         val state = BridgeRepository.state.value
         if (!state.roleConfigured || state.role != DeviceRole.PHONE_SENDER) return
-        val prev = activeConnectedBoxId.getAndSet(box.id)
-        if (prev != box.id) {
+        activeConnectedBoxId.set(box.id)
+        val normalizedKey = box.name.removeSuffix(" (BLE)").trim().lowercase()
+        val now = System.currentTimeMillis()
+        if (normalizedKey != lastNotifiedBoxKey || now - lastNotifiedAtMs >= 30_000L) {
+            lastNotifiedBoxKey = normalizedKey
+            lastNotifiedAtMs = now
             CarBridgeNotifier.notifyBoxConnected(context, box)
         }
     }
@@ -163,7 +171,7 @@ object CarBridgeConnectionManager {
         discoveryStartedAtMs = System.currentTimeMillis()
         val state = BridgeRepository.state.value
         val bleEnabled = state.connectionMode.allowsBle && (state.bleEnabled || state.proximityOnly2m)
-        client?.startDiscovery(enableBle = bleEnabled)
+        client?.startDiscovery(enableLan = state.connectionMode.allowsLan, enableBle = bleEnabled)
         if (state.connectionMode.allowsLan) {
             client?.sendActiveProbe(listOfNotNull(state.lastKnownLanHost))
         }
@@ -183,9 +191,15 @@ object CarBridgeConnectionManager {
 
     fun applyConnectionMode(context: Context, mode: ConnectionMode) {
         init(context)
-        client?.refreshBleScan(mode.allowsBle)
+        val st = BridgeRepository.state.value
+        val bleEnabled = mode.allowsBle && (st.bleEnabled || st.proximityOnly2m)
+        if (activeConsumers > 0) {
+            client?.startDiscovery(enableLan = mode.allowsLan, enableBle = bleEnabled)
+        } else {
+            client?.refreshBleScan(bleEnabled)
+        }
         if (mode.allowsLan) {
-            client?.sendActiveProbe(listOfNotNull(BridgeRepository.state.value.lastKnownLanHost))
+            client?.sendActiveProbe(listOfNotNull(st.lastKnownLanHost))
         }
         scope.launch { fastReconnectSavedEndpoints(context.applicationContext) }
     }
@@ -275,9 +289,14 @@ object CarBridgeConnectionManager {
                 val state = BridgeRepository.state.value
                 val needTempScan = activeConsumers == 0
                 if (needTempScan) {
-                    client?.startDiscovery(enableBle = state.bleEnabled || state.proximityOnly2m)
+                    client?.startDiscovery(
+                        enableLan = state.connectionMode.allowsLan,
+                        enableBle = state.connectionMode.allowsBle && (state.bleEnabled || state.proximityOnly2m)
+                    )
                 }
-                client?.sendActiveProbe(listOfNotNull(state.lastKnownLanHost))
+                if (state.connectionMode.allowsLan) {
+                    client?.sendActiveProbe(listOfNotNull(state.lastKnownLanHost))
+                }
                 repeat(10) {
                     delay(500L)
                     found = BridgeRepository.state.value.discoveredBoxes.firstOrNull { !it.isLocalDemo }
@@ -330,10 +349,12 @@ object CarBridgeConnectionManager {
         if (!hasFine && !hasCoarse) return false
 
         val lm = context.getSystemService(Context.LOCATION_SERVICE) as? LocationManager ?: return false
+        val cutoffMs = System.currentTimeMillis() - 15 * 60_000L
         val best: Location = runCatching {
             val providers = lm.getProviders(true)
             providers.mapNotNull { runCatching { lm.getLastKnownLocation(it) }.getOrNull() }
-                .minByOrNull { it.accuracy }
+                .filter { it.time >= cutoffMs }
+                .minWithOrNull(compareByDescending<Location> { it.time / 30_000L }.thenBy { it.accuracy })
         }.getOrNull() ?: return false
 
         BridgeRepository.setParkingPin(
@@ -389,9 +410,9 @@ object CarBridgeConnectionManager {
             rawText = clean,
             preferredTarget = MapProvider.AUTO,
             action = BridgeAction.CLIPBOARD,
-            fallbackLanHost = state.lastKnownLanHost,
+            fallbackLanHost = if (state.proximityOnly2m || !state.connectionMode.allowsLan) null else state.lastKnownLanHost,
             fallbackLanPort = state.lastKnownLanPort,
-            fallbackBleAddress = state.lastKnownBleAddress,
+            fallbackBleAddress = if (state.proximityOnly2m || !state.connectionMode.allowsBle) null else state.lastKnownBleAddress,
             onWorkingBoxResolved = { BridgeRepository.selectPairedBox(context, it) }
         ) ?: Result.failure(IllegalStateException("Chưa khởi tạo kết nối"))
         res.onSuccess {
@@ -417,9 +438,9 @@ object CarBridgeConnectionManager {
             rawText = "PULL",
             preferredTarget = MapProvider.AUTO,
             action = BridgeAction.PULL_CLIPBOARD,
-            fallbackLanHost = state.lastKnownLanHost,
+            fallbackLanHost = if (state.proximityOnly2m || !state.connectionMode.allowsLan) null else state.lastKnownLanHost,
             fallbackLanPort = state.lastKnownLanPort,
-            fallbackBleAddress = state.lastKnownBleAddress,
+            fallbackBleAddress = if (state.proximityOnly2m || !state.connectionMode.allowsBle) null else state.lastKnownBleAddress,
             onWorkingBoxResolved = { BridgeRepository.selectPairedBox(context, it) }
         ) ?: Result.failure(IllegalStateException("Chưa khởi tạo kết nối"))
 
@@ -440,11 +461,13 @@ object CarBridgeConnectionManager {
         init(context)
         val state = BridgeRepository.state.value
         val box = state.pairedBox ?: state.discoveredBoxes.firstOrNull() ?: run {
-            (if (state.connectionMode.allowsLan) state.lastKnownLanHost else null)?.let { host ->
-                DiscoveredBox("saved-$host", state.boxName, host, state.lastKnownLanPort, TransportChannel.LAN, state.lastKnownBleAddress)
-            } ?: (if (state.connectionMode.allowsBle) state.lastKnownBleAddress else null)?.let { addr ->
-                DiscoveredBox("ble-$addr", state.boxName, addr, 0, TransportChannel.BLE, addr)
-            }
+            if (!state.proximityOnly2m) {
+                (if (state.connectionMode.allowsLan) state.lastKnownLanHost else null)?.let { host ->
+                    DiscoveredBox("saved-$host", state.boxName, host, state.lastKnownLanPort, TransportChannel.LAN, state.lastKnownBleAddress)
+                } ?: (if (state.connectionMode.allowsBle) state.lastKnownBleAddress else null)?.let { addr ->
+                    DiscoveredBox("ble-$addr", state.boxName, addr, 0, TransportChannel.BLE, addr)
+                }
+            } else null
         } ?: return Result.failure(IllegalStateException("Chưa thấy Android Box"))
 
         val res = client?.sendHybridToBox(
@@ -457,9 +480,9 @@ object CarBridgeConnectionManager {
             rawText = cmd,
             preferredTarget = MapProvider.AUTO,
             action = BridgeAction.BOX_SYSTEM_CMD,
-            fallbackLanHost = state.lastKnownLanHost,
+            fallbackLanHost = if (state.proximityOnly2m || !state.connectionMode.allowsLan) null else state.lastKnownLanHost,
             fallbackLanPort = state.lastKnownLanPort,
-            fallbackBleAddress = state.lastKnownBleAddress,
+            fallbackBleAddress = if (state.proximityOnly2m || !state.connectionMode.allowsBle) null else state.lastKnownBleAddress,
             onWorkingBoxResolved = { BridgeRepository.selectPairedBox(context, it) }
         ) ?: Result.failure(IllegalStateException("Chưa khởi tạo kết nối"))
 
@@ -685,6 +708,7 @@ object CarBridgeConnectionManager {
             try {
                 val state = BridgeRepository.state.value
                 val box = state.pairedBox ?: state.discoveredBoxes.firstOrNull() ?: return@launch
+                var resolvedBox = box
                 val res = client?.sendHybridToBox(
                     primaryBox = box,
                     discoveredBoxes = state.discoveredBoxes,
@@ -696,13 +720,37 @@ object CarBridgeConnectionManager {
                     resolvedUrl = pending.resolvedUrl,
                     preferredTarget = pending.preferredTarget,
                     action = pending.action,
-                    fallbackLanHost = state.lastKnownLanHost,
+                    fallbackLanHost = if (state.proximityOnly2m || !state.connectionMode.allowsLan) null else state.lastKnownLanHost,
                     fallbackLanPort = state.lastKnownLanPort,
-                    fallbackBleAddress = state.lastKnownBleAddress,
-                    onWorkingBoxResolved = { working -> BridgeRepository.selectPairedBox(ctx, working) }
+                    fallbackBleAddress = if (state.proximityOnly2m || !state.connectionMode.allowsBle) null else state.lastKnownBleAddress,
+                    onWorkingBoxResolved = { working ->
+                        resolvedBox = working
+                        BridgeRepository.selectPairedBox(ctx, working)
+                    }
                 )
                 if (res?.isSuccess == true) {
+                    val msg = res.getOrNull().orEmpty()
+                    onBoxSeenOnline(ctx, resolvedBox)
+                    CarBridgeNotifier.cancelSendFailedNotification(ctx)
                     saveQueue(null)
+                    if (!resolvedBox.isLocalDemo) {
+                        val spec = if (pending.action == BridgeAction.MAP) {
+                            MapIntentLauncher.buildLaunchSpec(ctx, pending.parsed, pending.preferredTarget)
+                        } else null
+                        BridgeRepository.recordTransfer(
+                            direction = when (pending.action) {
+                                BridgeAction.MEDIA_LINK -> "GỬI MEDIA"
+                                BridgeAction.WEB_LINK -> "GỬI WEB"
+                                else -> "ĐÃ GỬI"
+                            },
+                            peerName = resolvedBox.name,
+                            parsed = pending.parsed,
+                            targetProvider = spec?.effectiveProvider ?: MapProvider.UNKNOWN,
+                            intentUri = spec?.intentUri ?: pending.resolvedUrl,
+                            transportUsed = resolvedBox.channel.label,
+                            status = msg.ifBlank { "Smart Queue đã gửi" }
+                        )
+                    }
                     BridgeRepository.setStatusBanner("Smart Queue: Đã tự động gửi ${pending.parsed.title}")
                 }
             } finally {
@@ -717,12 +765,13 @@ object CarBridgeConnectionManager {
             while (isActive) {
                 delay(5000L)
                 BridgeRepository.pruneStaleBoxes(maxAgeMs = 30_000L)
+                client?.pruneBleCache()
                 val ctx = appContext
                 val state = BridgeRepository.state.value
                 var stillHasOnlineBox = state.discoveredBoxes.any { !it.isLocalDemo }
                 val elapsedSinceStart = System.currentTimeMillis() - discoveryStartedAtMs
                 // Verify saved LAN endpoint with a sub-100ms unicast PING before declaring disconnect (prevents false Parking Pin!)
-                if (!stillHasOnlineBox && !state.proximityOnly2m && !state.lastKnownLanHost.isNullOrBlank()) {
+                if (!stillHasOnlineBox && state.connectionMode.allowsLan && !state.proximityOnly2m && !state.lastKnownLanHost.isNullOrBlank()) {
                     val alive = client?.probeDirectLanBox(state.lastKnownLanHost, state.lastKnownLanPort)
                     if (alive != null) {
                         BridgeRepository.upsertDiscoveredBox(alive)
@@ -730,11 +779,12 @@ object CarBridgeConnectionManager {
                     }
                 }
                 // Save battery: step down BLE scan to BALANCED once Box is stably online after 10s
-                if (state.bleEnabled || state.proximityOnly2m) {
+                if (state.connectionMode.allowsBle && (state.bleEnabled || state.proximityOnly2m)) {
                     val shouldUseBalanced = stillHasOnlineBox && elapsedSinceStart >= 10_000L
                     client?.setBleBalancedMode(shouldUseBalanced)
                 }
                 if (!stillHasOnlineBox && activeConnectedBoxId.getAndSet(null) != null && ctx != null) {
+                    lastNotifiedBoxKey = null
                     CarBridgeNotifier.cancelBoxConnectedNotification(ctx)
                     if (state.role == DeviceRole.PHONE_SENDER) {
                         val saved = saveParkingPinNow(ctx, "Tự lưu khi rời xe")
@@ -757,7 +807,9 @@ object CarBridgeConnectionManager {
             val cb = object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) {
                     if (activeConsumers > 0) {
-                        client?.restartNsdAndProbe()
+                        if (BridgeRepository.state.value.connectionMode.allowsLan) {
+                            client?.restartNsdAndProbe()
+                        }
                         scope.launch { fastReconnectSavedEndpoints(context) }
                     }
                     scope.launch {
@@ -767,7 +819,9 @@ object CarBridgeConnectionManager {
 
                 override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
                     if (activeConsumers > 0) {
-                        client?.restartNsdAndProbe()
+                        if (BridgeRepository.state.value.connectionMode.allowsLan) {
+                            client?.restartNsdAndProbe()
+                        }
                         scope.launch { fastReconnectSavedEndpoints(context) }
                     }
                 }

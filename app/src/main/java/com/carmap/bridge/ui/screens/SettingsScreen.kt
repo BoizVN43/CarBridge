@@ -57,8 +57,10 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -85,7 +87,9 @@ import com.carmap.bridge.model.ThemeMode
 import com.carmap.bridge.model.TransportChannel
 import com.carmap.bridge.network.BleStatus
 import com.carmap.bridge.network.CarBridgeConnectionManager
+import com.carmap.bridge.parser.MediaAppTarget
 import com.carmap.bridge.parser.MediaLinkHelper
+import com.carmap.bridge.service.BoxReceiverService
 import com.carmap.bridge.ui.components.BoxQrPairingDialog
 import com.carmap.bridge.ui.components.CockpitPill
 import com.carmap.bridge.ui.components.PhoneQrPairInputDialog
@@ -101,7 +105,10 @@ import com.carmap.bridge.ui.theme.LocalCockpitAccents
 import com.carmap.bridge.update.AppUpdater
 import com.carmap.bridge.update.RemoteReleaseInfo
 import com.carmap.bridge.util.RootHelper
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @Composable
 fun SettingsScreen(
@@ -122,6 +129,7 @@ fun SettingsScreen(
     onRequestBlePermissions: () -> Unit,
     onRequestOverlayPermission: () -> Unit,
     onRequestNotificationPermission: () -> Unit,
+    onRefreshPermissions: () -> Unit,
     onRequestBatteryOptimization: () -> Unit
 ) {
     val context = LocalContext.current
@@ -231,7 +239,7 @@ fun SettingsScreen(
                                 accents = accents,
                                 adaptive = adaptive
                             )
-                            RootSettingsCard(state, accents, adaptive)
+                            RootSettingsCard(state, accents, adaptive, onRefreshPermissions)
                             BoxPermissionsCard(
                                 canDrawOverlays = canDrawOverlays,
                                 hasNotificationPerm = hasNotificationPerm,
@@ -318,7 +326,7 @@ fun SettingsScreen(
                             adaptive = adaptive
                         )
                     }
-                    item { RootSettingsCard(state, accents, adaptive) }
+                    item { RootSettingsCard(state, accents, adaptive, onRefreshPermissions) }
                     item {
                         BoxPermissionsCard(
                             canDrawOverlays = canDrawOverlays,
@@ -539,23 +547,24 @@ private fun AppearanceAndUpdateCard(
                 }
             }
         }
-        SettingsDivider()
-        SettingsActionRow(
-            icon = Icons.Rounded.SystemUpdate,
-            tint = if (availableUpdate != null) accents.emerald else accents.cyan,
-            bg = if (availableUpdate != null) accents.emeraldContainer else accents.cyanContainer,
-            title = if (availableUpdate != null) "Có bản mới v${availableUpdate.versionName}" else "Kiểm tra cập nhật OTA",
-            subtitle = if (availableUpdate != null) {
-                "Nhấn để tải và cài đè từ GitHub Releases"
-            } else {
-                "Phiên bản hiện tại: v$versionName · GitHub Releases"
-            },
-            trailingText = if (availableUpdate != null) "Cập nhật" else "Kiểm tra",
-            trailingHighlight = availableUpdate != null,
-            onClick = onCheckUpdate
-        )
+        if (availableUpdate == null) {
+            SettingsDivider()
+            SettingsActionRow(
+                icon = Icons.Rounded.SystemUpdate,
+                tint = accents.cyan,
+                bg = accents.cyanContainer,
+                title = "Kiểm tra cập nhật OTA",
+                subtitle = "Phiên bản hiện tại: v$versionName · GitHub Releases",
+                trailingText = "Kiểm tra",
+                trailingHighlight = false,
+                onClick = onCheckUpdate
+            )
+        }
     }
 }
+
+private val ipv4Regex = Regex("""^((25[0-5]|2[0-4]\d|[01]?\d\d?)\.){3}(25[0-5]|2[0-4]\d|[01]?\d\d?)$""")
+private val macRegex = Regex("""^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$""")
 
 @Composable
 private fun AddRecentDeviceDialog(
@@ -567,6 +576,11 @@ private fun AddRecentDeviceDialog(
     var selectedChannel by remember { mutableStateOf(TransportChannel.LAN) }
     var deviceName by remember { mutableStateOf("") }
     var endpoint by remember { mutableStateOf("") }
+    val trimmedEndpoint = endpoint.trim()
+    val isEndpointValid = when (selectedChannel) {
+        TransportChannel.LAN -> ipv4Regex.matches(trimmedEndpoint) && trimmedEndpoint != "127.0.0.1" && trimmedEndpoint != "0.0.0.0"
+        TransportChannel.BLE -> macRegex.matches(trimmedEndpoint)
+    }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -638,6 +652,20 @@ private fun AddRecentDeviceDialog(
                             if (selectedChannel == TransportChannel.LAN) "VD: 192.168.1.20" else "VD: AA:BB:CC:DD:EE:FF"
                         )
                     },
+                    isError = trimmedEndpoint.isNotEmpty() && !isEndpointValid,
+                    supportingText = if (trimmedEndpoint.isNotEmpty() && !isEndpointValid) {
+                        {
+                            Text(
+                                text = if (selectedChannel == TransportChannel.LAN) {
+                                    "Định dạng IPv4 không hợp lệ (VD: 192.168.1.20)"
+                                } else {
+                                    "Định dạng MAC không hợp lệ (VD: AA:BB:CC:DD:EE:FF)"
+                                },
+                                color = accents.coral,
+                                fontSize = 11.sp
+                            )
+                        }
+                    } else null,
                     singleLine = true,
                     shape = RoundedCornerShape(14.dp),
                     colors = cockpitTextFieldColors(),
@@ -661,12 +689,12 @@ private fun AddRecentDeviceDialog(
         confirmButton = {
             Button(
                 onClick = {
-                    if (endpoint.isNotBlank()) {
-                        onAdd(deviceName.trim(), endpoint.trim(), selectedChannel)
+                    if (isEndpointValid) {
+                        onAdd(deviceName.trim(), trimmedEndpoint, selectedChannel)
                         onDismiss()
                     }
                 },
-                enabled = endpoint.isNotBlank(),
+                enabled = isEndpointValid,
                 shape = RoundedCornerShape(999.dp),
                 colors = ButtonDefaults.buttonColors(
                     containerColor = accents.emerald,
@@ -723,6 +751,10 @@ private fun PhoneDevicesAndPairingCard(
                 }
                 BridgeRepository.upsertDiscoveredBox(parsed.box)
                 BridgeRepository.selectPairedBox(context, parsed.box)
+                if (BridgeRepository.state.value.connectionMode == ConnectionMode.BLE_ONLY) {
+                    BridgeRepository.setConnectionMode(ConnectionMode.AUTO)
+                    CarBridgeConnectionManager.applyConnectionMode(context, ConnectionMode.AUTO)
+                }
             },
             onFallbackManual = { showQrInput = true },
             onDismiss = { showCameraScanner = false }
@@ -737,6 +769,10 @@ private fun PhoneDevicesAndPairingCard(
                 }
                 BridgeRepository.upsertDiscoveredBox(parsed.box)
                 BridgeRepository.selectPairedBox(context, parsed.box)
+                if (BridgeRepository.state.value.connectionMode == ConnectionMode.BLE_ONLY) {
+                    BridgeRepository.setConnectionMode(ConnectionMode.AUTO)
+                    CarBridgeConnectionManager.applyConnectionMode(context, ConnectionMode.AUTO)
+                }
             },
             onDismiss = { showQrInput = false }
         )
@@ -1062,6 +1098,18 @@ private fun BoxIdentityAndConnectionCard(
     onToggleBoxService: (Boolean) -> Unit,
     onToggleAutoStartOnBoot: (Boolean) -> Unit
 ) {
+    val context = LocalContext.current
+    var previousBoxName by remember { mutableStateOf(state.boxName) }
+    LaunchedEffect(state.boxName) {
+        if (state.boxName != previousBoxName) {
+            previousBoxName = state.boxName
+            if (BridgeRepository.state.value.boxServiceRunning) {
+                delay(500L)
+                BoxReceiverService.refreshTransport(context)
+            }
+        }
+    }
+
     SettingsGroupCard(title = "DANH TÍNH & KẾT NỐI") {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -1155,7 +1203,11 @@ private fun BoxMapsAndMediaCard(
     adaptive: AdaptiveMetrics
 ) {
     val context = LocalContext.current
-    val detectedYtMusic = remember { MediaLinkHelper.resolveBestYouTubeMusicApp(context) }
+    val detectedYtMusic by produceState<MediaAppTarget?>(initialValue = null, key1 = context) {
+        value = withContext(Dispatchers.IO) {
+            MediaLinkHelper.resolveBestYouTubeMusicApp(context)
+        }
+    }
 
     SettingsGroupCard(title = "BẢN ĐỒ & GIẢI TRÍ") {
         SettingsToggleRow(
@@ -1304,7 +1356,8 @@ private fun BoxPermissionsCard(
 private fun RootSettingsCard(
     state: BridgeUiState,
     accents: CockpitAccents,
-    adaptive: AdaptiveMetrics
+    adaptive: AdaptiveMetrics,
+    onRefreshPermissions: () -> Unit
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -1326,7 +1379,8 @@ private fun RootSettingsCard(
                     val granted = RootHelper.checkRootAccess()
                     BridgeRepository.setRootDetected(granted)
                     if (granted) {
-                        val (_, msg) = RootHelper.applySystemPrivileges(context.packageName)
+                        val (ok, msg) = RootHelper.applySystemPrivileges(context.packageName)
+                        if (ok) onRefreshPermissions()
                         Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
                     } else {
                         Toast.makeText(context, "Chưa thấy hoặc bị từ chối quyền Root (su)", Toast.LENGTH_SHORT).show()
@@ -1347,7 +1401,8 @@ private fun RootSettingsCard(
                         BridgeRepository.setRootDetected(granted)
                         if (granted) {
                             BridgeRepository.setRootModeEnabled(true)
-                            val (_, msg) = RootHelper.applySystemPrivileges(context.packageName)
+                            val (ok, msg) = RootHelper.applySystemPrivileges(context.packageName)
+                            if (ok) onRefreshPermissions()
                             Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
                         } else {
                             BridgeRepository.setRootModeEnabled(false)

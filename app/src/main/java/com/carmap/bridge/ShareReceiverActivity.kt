@@ -66,11 +66,13 @@ import kotlinx.coroutines.delay
 class ShareReceiverActivity : ComponentActivity() {
 
     private val currentIntentState = mutableStateOf<Intent?>(null)
+    private var intentNonceState by mutableIntStateOf(0)
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
         currentIntentState.value = intent
+        intentNonceState += 1
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -80,6 +82,7 @@ class ShareReceiverActivity : ComponentActivity() {
 
         setContent {
             val activeIntent = currentIntentState.value ?: intent
+            val activeNonce = intentNonceState
             val sharedText = activeIntent?.getStringExtra(Intent.EXTRA_TEXT).orEmpty()
             val subject = activeIntent?.getStringExtra(Intent.EXTRA_SUBJECT).orEmpty()
             val fullInput = listOf(subject, sharedText).filter { it.isNotBlank() }.joinToString("\n").trim()
@@ -87,9 +90,9 @@ class ShareReceiverActivity : ComponentActivity() {
             val shortcutId = activeIntent?.getStringExtra(ShortcutManagerCompat.EXTRA_SHORTCUT_ID)
 
             val state by BridgeRepository.state.collectAsState()
-            var parsed by remember(fullInput) { mutableStateOf<ParsedMapLink?>(null) }
-            var sending by remember(fullInput) { mutableStateOf(true) }
-            var errorMessage by remember(fullInput) { mutableStateOf<String?>(null) }
+            var parsed by remember(fullInput, activeNonce) { mutableStateOf<ParsedMapLink?>(null) }
+            var sending by remember(fullInput, activeNonce) { mutableStateOf(true) }
+            var errorMessage by remember(fullInput, activeNonce) { mutableStateOf<String?>(null) }
             var retryNonce by remember { mutableIntStateOf(0) }
 
             DisposableEffect(Unit) {
@@ -99,7 +102,7 @@ class ShareReceiverActivity : ComponentActivity() {
                 }
             }
 
-            LaunchedEffect(fullInput, retryNonce) {
+            LaunchedEffect(fullInput, activeNonce, retryNonce) {
                 if (fullInput.isBlank()) {
                     Toast.makeText(this@ShareReceiverActivity, "Không có liên kết để gửi", Toast.LENGTH_SHORT).show()
                     finish()
@@ -242,6 +245,9 @@ class ShareReceiverActivity : ComponentActivity() {
         val liveBox = shortcutMatch
             ?: targetHostOverride?.let {
                 DiscoveredBox("direct-$it", "Android Box ($it)", it, BoxNetworkConstants.TCP_PORT)
+            }
+            ?: stateNow.pairedBox?.takeIf { p ->
+                stateNow.discoveredBoxes.any { it.id == p.id && !it.isLocalDemo }
             }
             ?: stateNow.discoveredBoxes.firstOrNull { !it.isLocalDemo }
         if (liveBox != null) return liveBox

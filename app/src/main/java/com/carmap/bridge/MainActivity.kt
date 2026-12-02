@@ -12,6 +12,7 @@ import android.os.Bundle
 import android.os.PowerManager
 import android.provider.Settings
 import android.speech.RecognizerIntent
+import android.webkit.MimeTypeMap
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -37,6 +38,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -289,6 +291,7 @@ class MainActivity : ComponentActivity() {
             val scope = rememberCoroutineScope()
             val lifecycleOwner = LocalLifecycleOwner.current
             var selectedTab by rememberSaveable { mutableIntStateOf(0) }
+            var resumeTick by remember { mutableIntStateOf(0) }
             var sendFailedPopupMessage by remember { mutableStateOf<String?>(null) }
             var canDrawOverlays by remember { mutableStateOf(Settings.canDrawOverlays(this)) }
             var isBatteryIgnored by remember {
@@ -306,14 +309,28 @@ class MainActivity : ComponentActivity() {
                 )
             }
 
-            onNotifPermResult = { granted -> hasNotificationPerm = granted }
+            val refreshPermissions: () -> Unit = {
+                canDrawOverlays = Settings.canDrawOverlays(this@MainActivity)
+                isBatteryIgnored = (getSystemService(Context.POWER_SERVICE) as? PowerManager)
+                    ?.isIgnoringBatteryOptimizations(packageName) == true
+                hasNotificationPerm = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.POST_NOTIFICATIONS) ==
+                        PackageManager.PERMISSION_GRANTED
+                } else true
+                resumeTick += 1
+            }
 
-            onBlePermResult = {
-                val curState = BridgeRepository.state.value
-                if (curState.roleConfigured && curState.role == DeviceRole.CAR_BOX_RECEIVER) {
-                    BoxReceiverService.refreshBle(this@MainActivity)
-                } else {
-                    CarBridgeConnectionManager.refreshBle(curState.bleEnabled || curState.proximityOnly2m)
+            SideEffect {
+                onNotifPermResult = { granted -> hasNotificationPerm = granted }
+
+                onBlePermResult = {
+                    val curState = BridgeRepository.state.value
+                    if (curState.roleConfigured && curState.role == DeviceRole.CAR_BOX_RECEIVER) {
+                        BoxReceiverService.refreshBle(this@MainActivity)
+                    } else {
+                        CarBridgeConnectionManager.refreshBle(curState.bleEnabled || curState.proximityOnly2m)
+                    }
+                    resumeTick += 1
                 }
             }
 
@@ -343,13 +360,7 @@ class MainActivity : ComponentActivity() {
                 val shouldDiscover = state.roleConfigured && state.role == DeviceRole.PHONE_SENDER
                 val observer = LifecycleEventObserver { _, event ->
                     if (event == Lifecycle.Event.ON_RESUME) {
-                        canDrawOverlays = Settings.canDrawOverlays(this@MainActivity)
-                        isBatteryIgnored = (getSystemService(Context.POWER_SERVICE) as? PowerManager)
-                            ?.isIgnoringBatteryOptimizations(packageName) == true
-                        hasNotificationPerm = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                            ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.POST_NOTIFICATIONS) ==
-                                PackageManager.PERMISSION_GRANTED
-                        } else true
+                        refreshPermissions()
                         if (shouldDiscover) {
                             CarBridgeConnectionManager.probeNow()
                             inspectClipboardForSuggestion()
@@ -390,12 +401,12 @@ class MainActivity : ComponentActivity() {
             }
 
             var installedMaps by remember { mutableStateOf<Map<MapProvider, Boolean>>(emptyMap()) }
-            LaunchedEffect(Unit) {
+            LaunchedEffect(resumeTick) {
                 installedMaps = withContext(Dispatchers.IO) {
                     MapIntentLauncher.isAnyMapAppInstalled(this@MainActivity)
                 }
             }
-            val bleStatus = remember(state.bleAdvertising, state.bleScanning, state.bleEnabled) {
+            val bleStatus = remember(state.bleAdvertising, state.bleScanning, state.bleEnabled, resumeTick) {
                 BlePermissionsHelper.inspectStatus(
                     context = this@MainActivity,
                     advertisingActive = state.bleAdvertising,
@@ -451,6 +462,10 @@ class MainActivity : ComponentActivity() {
                                                     }
                                                     BridgeRepository.upsertDiscoveredBox(parsed.box)
                                                     BridgeRepository.selectPairedBox(this@MainActivity, parsed.box)
+                                                    if (BridgeRepository.state.value.connectionMode == ConnectionMode.BLE_ONLY) {
+                                                        BridgeRepository.setConnectionMode(ConnectionMode.AUTO)
+                                                        CarBridgeConnectionManager.applyConnectionMode(this@MainActivity, ConnectionMode.AUTO)
+                                                    }
                                                 }
                                             },
                                             onSendLink = { rawText, target ->
@@ -587,9 +602,12 @@ class MainActivity : ComponentActivity() {
                                                                         "${packageName}.fileprovider",
                                                                         f
                                                                     )
+                                                                    val mime = MimeTypeMap.getSingleton()
+                                                                        .getMimeTypeFromExtension(f.extension.lowercase())
+                                                                        ?: "*/*"
                                                                     startActivity(
                                                                         Intent(Intent.ACTION_VIEW).apply {
-                                                                            setDataAndType(uri, "image/*")
+                                                                            setDataAndType(uri, mime)
                                                                             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                                                                         }
                                                                     )
@@ -719,6 +737,7 @@ class MainActivity : ComponentActivity() {
                                                 notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
                                             }
                                         },
+                                        onRefreshPermissions = refreshPermissions,
                                         onRequestBatteryOptimization = {
                                             runCatching {
                                                 val intent = Intent(

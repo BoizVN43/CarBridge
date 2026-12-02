@@ -43,7 +43,7 @@ data class BridgeUiState(
     val autoLaunchUiOnBoot: Boolean = false,
     val lastBootStartNote: String? = null,
     val boxName: String = "Android Box Mazda CX-5",
-    val pairingPin: String = "2689",
+    val pairingPin: String = "",
     val boxServiceRunning: Boolean = false,
     val connectionMode: ConnectionMode = ConnectionMode.AUTO,
     val bleEnabled: Boolean = true,
@@ -94,6 +94,13 @@ object BridgeRepository {
     private var heavyLoaded: Boolean = false
     @Volatile
     private var pendingCollectionsPersist: Boolean = false
+    @Volatile
+    private var historyClearedBeforeLoad: Boolean = false
+    @Volatile
+    private var savedPlacesClearedBeforeLoad: Boolean = false
+    @Volatile
+    private var clipboardClearedBeforeLoad: Boolean = false
+    private val removedSavedPlaceIds = ConcurrentHashMap.newKeySet<String>()
     private var appContext: Context? = null
     private var configPersistJob: Job? = null
     private val boxLastSeenMap = ConcurrentHashMap<String, Long>()
@@ -160,10 +167,27 @@ object BridgeRepository {
         ioScope.launch {
             val heavy = AppPreferences.loadHeavyCollections(app)
             _state.update { cur ->
+                val mergedHistory = if (historyClearedBeforeLoad) {
+                    cur.history
+                } else {
+                    (cur.history + heavy.history).distinctBy { it.id }.take(40)
+                }
+                val mergedPlaces = if (savedPlacesClearedBeforeLoad) {
+                    cur.savedPlaces
+                } else {
+                    (cur.savedPlaces + heavy.savedPlaces.filterNot { it.id in removedSavedPlaceIds })
+                        .distinctBy { it.id }
+                        .take(12)
+                }
+                val mergedClipboard = if (clipboardClearedBeforeLoad) {
+                    cur.clipboardHistory
+                } else {
+                    (cur.clipboardHistory + heavy.clipboardHistory).distinct().take(8)
+                }
                 cur.copy(
-                    history = (cur.history + heavy.history).distinctBy { it.id }.take(40),
-                    savedPlaces = (cur.savedPlaces + heavy.savedPlaces).distinctBy { it.id }.take(12),
-                    clipboardHistory = (cur.clipboardHistory + heavy.clipboardHistory).distinct().take(8),
+                    history = mergedHistory,
+                    savedPlaces = mergedPlaces,
+                    clipboardHistory = mergedClipboard,
                     parkingPin = cur.parkingPin ?: heavy.parkingPin,
                     pendingQueueTitle = cur.pendingQueueTitle ?: heavy.pendingQueueTitle
                 )
@@ -728,6 +752,9 @@ object BridgeRepository {
     }
 
     fun removeSavedPlace(id: String) {
+        if (!heavyLoaded) {
+            removedSavedPlaceIds.add(id)
+        }
         _state.update { cur ->
             cur.copy(savedPlaces = cur.savedPlaces.filterNot { it.id == id })
         }
@@ -736,6 +763,9 @@ object BridgeRepository {
     }
 
     fun clearHistory() {
+        if (!heavyLoaded) {
+            historyClearedBeforeLoad = true
+        }
         _state.update { it.copy(history = emptyList()) }
         persistCollections()
     }
@@ -757,6 +787,9 @@ object BridgeRepository {
     }
 
     fun clearClipboardHistory() {
+        if (!heavyLoaded) {
+            clipboardClearedBeforeLoad = true
+        }
         _state.update { it.copy(clipboardHistory = emptyList(), lastReceivedClipboard = null) }
         persistCollections()
     }

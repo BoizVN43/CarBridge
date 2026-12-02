@@ -300,27 +300,11 @@ fun AppUpdateDialog(
                 is OtaUpdateState.UpdateAvailable -> {
                     Button(
                         onClick = {
-                            scope.launch {
-                                val file = AppUpdater.downloadUpdate(context, state.release)
-                                if (file != null) {
-                                    val st = BridgeRepository.state.value
-                                    val silentOk = if (st.role == DeviceRole.CAR_BOX_RECEIVER &&
-                                        st.rootModeEnabled &&
-                                        st.rootSilentInstall &&
-                                        RootHelper.isRootGranted
-                                    ) {
-                                        Toast.makeText(context, "Đang cài đè im lặng qua Root...", Toast.LENGTH_SHORT).show()
-                                        val (ok, _) = RootHelper.silentInstallApk(file)
-                                        ok
-                                    } else {
-                                        false
-                                    }
-                                    if (!silentOk) {
-                                        val launched = AppUpdater.launchApkInstaller(context, file)
-                                        if (!launched) permissionNotice = true
-                                    }
-                                }
-                            }
+                            AppUpdater.startDownloadAndInstall(
+                                context = context,
+                                release = state.release,
+                                onNeedInstallPermission = { permissionNotice = true }
+                            )
                         },
                         colors = ButtonDefaults.buttonColors(
                             containerColor = accents.emerald,

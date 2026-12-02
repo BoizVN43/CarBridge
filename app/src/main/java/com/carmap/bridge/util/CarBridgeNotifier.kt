@@ -29,6 +29,12 @@ object CarBridgeNotifier {
     private const val NOTIF_ID_CONNECTED = 5002
     private const val NOTIF_ID_SEND_FAILED = 5003
 
+    private const val REQ_OTA = 5100
+    private const val REQ_CONN_OPEN = 5101
+    private const val REQ_CONN_CLIP = 5102
+    private const val REQ_CONN_VOICE = 5103
+    private const val REQ_SEND_FAILED = 5104
+
     private fun ensureChannels(context: Context) {
         val mgr = context.getSystemService(NotificationManager::class.java) ?: return
         val otaChannel = NotificationChannel(
@@ -78,14 +84,14 @@ object CarBridgeNotifier {
         }
         val pi = PendingIntent.getActivity(
             context,
-            NOTIF_ID_OTA,
+            REQ_OTA,
             openIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
         val sizePart = if (sizeLabel.isNotBlank()) " ($sizeLabel)" else ""
         val notif = NotificationCompat.Builder(context, CHANNEL_OTA)
-            .setSmallIcon(R.drawable.ic_car_map)
+            .setSmallIcon(R.drawable.ic_stat_car_map)
             .setContentTitle("CarBridge v$versionName đã sẵn sàng")
             .setContentText("Có bản cập nhật mới$sizePart. Nhấn để tải và cài đè ngay.")
             .setPriority(NotificationCompat.PRIORITY_HIGH)
@@ -105,7 +111,7 @@ object CarBridgeNotifier {
         }
         val openPi = PendingIntent.getActivity(
             context,
-            NOTIF_ID_CONNECTED,
+            REQ_CONN_OPEN,
             openIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
@@ -116,7 +122,7 @@ object CarBridgeNotifier {
         }
         val clipPi = PendingIntent.getActivity(
             context,
-            NOTIF_ID_CONNECTED + 1,
+            REQ_CONN_CLIP,
             clipIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
@@ -127,13 +133,13 @@ object CarBridgeNotifier {
         }
         val voicePi = PendingIntent.getActivity(
             context,
-            NOTIF_ID_CONNECTED + 2,
+            REQ_CONN_VOICE,
             voiceIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
         val notif = NotificationCompat.Builder(context, CHANNEL_CONNECTION)
-            .setSmallIcon(R.drawable.ic_car_map)
+            .setSmallIcon(R.drawable.ic_stat_car_map)
             .setContentTitle("Đã kết nối với ${box.name}")
             .setContentText("${box.channel.label} (${box.host}) · Sẵn sàng gửi bản đồ & Clipboard")
             .setPriority(NotificationCompat.PRIORITY_DEFAULT)
@@ -160,7 +166,7 @@ object CarBridgeNotifier {
         }
         val openPi = PendingIntent.getActivity(
             context,
-            NOTIF_ID_SEND_FAILED,
+            REQ_SEND_FAILED,
             openIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
@@ -168,7 +174,7 @@ object CarBridgeNotifier {
         val titleSafe = destinationTitle.ifBlank { "Địa điểm đã chọn" }
         val message = "Không gửi được \"$titleSafe\". $reason"
         val notif = NotificationCompat.Builder(context, CHANNEL_ALERT)
-            .setSmallIcon(R.drawable.ic_car_map)
+            .setSmallIcon(R.drawable.ic_stat_car_map)
             .setContentTitle("Chưa kết nối được với Android Box")
             .setContentText(message)
             .setStyle(NotificationCompat.BigTextStyle().bigText(message))

@@ -355,6 +355,25 @@ private fun SenderHeader(
     adaptive: AdaptiveMetrics,
     onOpenSettings: () -> Unit
 ) {
+    val isOnline = state.pairedBox != null && state.discoveredBoxes.any {
+        it.host == state.pairedBox.host && it.channel == state.pairedBox.channel
+    }
+    val pillBg = when {
+        !hasActiveBox -> accents.coralContainer
+        isOnline -> accents.emeraldContainer
+        else -> accents.amberContainer
+    }
+    val pillFg = when {
+        !hasActiveBox -> accents.coral
+        isOnline -> accents.emerald
+        else -> accents.amber
+    }
+    val statusText = when {
+        !hasActiveBox -> "CHƯA GHÉP"
+        isOnline -> "TRỰC TUYẾN"
+        else -> "ĐÃ GHÉP (NGOẠI TUYẾN)"
+    }
+
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.SpaceBetween,
@@ -380,7 +399,7 @@ private fun SenderHeader(
         CockpitPill(
             onClick = onOpenSettings,
             shape = RoundedCornerShape(999.dp),
-            color = if (hasActiveBox) accents.emeraldContainer else accents.coralContainer
+            color = pillBg
         ) {
             Row(
                 modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
@@ -390,19 +409,14 @@ private fun SenderHeader(
                     modifier = Modifier
                         .size(6.5.dp)
                         .clip(CircleShape)
-                        .background(if (hasActiveBox) accents.emerald else accents.coral)
+                        .background(pillFg)
                 )
                 Spacer(Modifier.width(5.dp))
                 Text(
-                    text = when {
-                        !hasActiveBox -> "CHƯA GHÉP"
-                        state.pairedBox?.channel == TransportChannel.BLE -> "BLE SẴN SÀNG"
-                        state.bleScanning -> "LAN + BLE"
-                        else -> "LAN SẴN SÀNG"
-                    },
+                    text = statusText,
                     fontSize = adaptive.sp(10.5f),
                     fontWeight = FontWeight.Bold,
-                    color = if (hasActiveBox) accents.emerald else accents.coral,
+                    color = pillFg,
                     maxLines = 1
                 )
             }
@@ -431,6 +445,10 @@ private fun HeroBoxTargetCard(
                 if (parsed.pin.isNotBlank()) BridgeRepository.updateSettings(pin = parsed.pin)
                 BridgeRepository.upsertDiscoveredBox(parsed.box)
                 BridgeRepository.selectPairedBox(context, parsed.box)
+                if (BridgeRepository.state.value.connectionMode == ConnectionMode.BLE_ONLY) {
+                    BridgeRepository.setConnectionMode(ConnectionMode.AUTO)
+                    CarBridgeConnectionManager.applyConnectionMode(context, ConnectionMode.AUTO)
+                }
             },
             onFallbackManual = { showManualQr = true },
             onDismiss = { showCameraScanner = false }
@@ -442,6 +460,10 @@ private fun HeroBoxTargetCard(
                 if (parsed.pin.isNotBlank()) BridgeRepository.updateSettings(pin = parsed.pin)
                 BridgeRepository.upsertDiscoveredBox(parsed.box)
                 BridgeRepository.selectPairedBox(context, parsed.box)
+                if (BridgeRepository.state.value.connectionMode == ConnectionMode.BLE_ONLY) {
+                    BridgeRepository.setConnectionMode(ConnectionMode.AUTO)
+                    CarBridgeConnectionManager.applyConnectionMode(context, ConnectionMode.AUTO)
+                }
             },
             onDismiss = { showManualQr = false }
         )

@@ -4,6 +4,7 @@ import android.app.Activity
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
@@ -193,7 +194,9 @@ fun CarMapTheme(
         }
     }
 
-    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+    BoxWithConstraints(
+        modifier = if (applySystemBars) Modifier.fillMaxSize() else Modifier.fillMaxWidth()
+    ) {
         val adaptive = AdaptiveMetrics.from(maxWidth, maxHeight)
         CompositionLocalProvider(
             LocalCockpitAccents provides accents,

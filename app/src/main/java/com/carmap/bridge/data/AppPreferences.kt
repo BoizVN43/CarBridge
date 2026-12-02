@@ -8,6 +8,7 @@ import com.carmap.bridge.model.DeviceRole
 import com.carmap.bridge.model.DiscoveredBox
 import com.carmap.bridge.model.LinkKind
 import com.carmap.bridge.model.MapProvider
+import com.carmap.bridge.model.MapWaypoint
 import com.carmap.bridge.model.ParsedMapLink
 import com.carmap.bridge.model.ParkingPin
 import com.carmap.bridge.model.SavedPlace
@@ -192,9 +193,19 @@ object AppPreferences {
         return resolved
     }
 
+    private fun resolveOrGeneratePin(p: SharedPreferences, fallbackPin: String? = null): String {
+        if (p.contains(KEY_PAIRING_PIN)) {
+            return p.getString(KEY_PAIRING_PIN, "") ?: ""
+        }
+        val generated = fallbackPin ?: (100000..999999).random().toString()
+        runCatching { p.edit().putString(KEY_PAIRING_PIN, generated).apply() }
+        return generated
+    }
+
     private fun readCoreStateFromPrefs(
         p: SharedPreferences,
-        bootNoteFallback: String?
+        bootNoteFallback: String?,
+        pinFallback: String? = null
     ): BridgeUiState {
         val theme = runCatching {
             ThemeMode.valueOf(p.getString(KEY_THEME_MODE, ThemeMode.DARK.name)!!)
@@ -255,6 +266,8 @@ object AppPreferences {
             emptyList()
         }
 
+        val pairingPin = resolveOrGeneratePin(p, pinFallback)
+
         return BridgeUiState(
             themeMode = theme,
             role = role,
@@ -268,7 +281,7 @@ object AppPreferences {
             lastKnownLanPort = lastLanPort,
             lastKnownBleAddress = lastBleAddr,
             boxName = p.getString(KEY_BOX_NAME, "Android Box Mazda CX-5") ?: "Android Box Mazda CX-5",
-            pairingPin = p.getString(KEY_PAIRING_PIN, "2689") ?: "2689",
+            pairingPin = pairingPin,
             connectionMode = connectionMode,
             bleEnabled = connectionMode.allowsBle,
             preferBleOverLan = connectionMode == ConnectionMode.BLE_ONLY,
@@ -331,12 +344,22 @@ object AppPreferences {
             editor.putInt(KEY_PAIRED_PORT, box.port)
             editor.putString(KEY_PAIRED_CHANNEL, box.channel.name)
             editor.putString(KEY_PAIRED_BLE, box.bleAddress)
+        } else {
+            editor.remove(KEY_PAIRED_ID)
+            editor.remove(KEY_PAIRED_NAME)
+            editor.remove(KEY_PAIRED_HOST)
+            editor.remove(KEY_PAIRED_PORT)
+            editor.remove(KEY_PAIRED_CHANNEL)
+            editor.remove(KEY_PAIRED_BLE)
         }
     }
 
     fun loadFastCoreState(context: Context): BridgeUiState {
         val dp = runCatching { bootPrefs(context) }.getOrNull()
         val dpBootNote = runCatching { dp?.getString(KEY_LAST_BOOT_START_NOTE, null) }.getOrNull()
+        val dpPin = runCatching {
+            dp?.takeIf { it.contains(KEY_PAIRING_PIN) }?.getString(KEY_PAIRING_PIN, "")
+        }.getOrNull()
         if (!isUserUnlocked(context)) {
             return if (dp != null) readCoreStateFromPrefs(dp, dpBootNote) else BridgeUiState()
         }
@@ -358,7 +381,7 @@ object AppPreferences {
             return recovered
         }
 
-        val core = readCoreStateFromPrefs(p, bootNote)
+        val core = readCoreStateFromPrefs(p, bootNote, dpPin)
         // One-time backfill mirror from CE -> Device-Protected storage for devices upgrading from <= v1.6.0
         if (pConfigured && dp != null && (!dp.getBoolean(KEY_ROLE_CONFIGURED, false) || !dp.contains(KEY_BOX_NAME))) {
             val ceId = p.getString(KEY_DEVICE_INSTANCE_ID, null)
@@ -492,6 +515,21 @@ object AppPreferences {
         }.getOrNull()
     }
 
+    private fun serializeWaypoint(wp: MapWaypoint): JSONObject = JSONObject().apply {
+        put("label", wp.label)
+        wp.lat?.let { put("lat", it) }
+        wp.lng?.let { put("lng", it) }
+    }
+
+    private fun parseWaypoint(o: JSONObject?): MapWaypoint? {
+        o ?: return null
+        val label = o.optString("label", "").trim()
+        val lat = if (o.has("lat") && !o.isNull("lat")) o.optDouble("lat") else null
+        val lng = if (o.has("lng") && !o.isNull("lng")) o.optDouble("lng") else null
+        if (label.isBlank() && lat == null && lng == null) return null
+        return MapWaypoint(label = label, lat = lat, lng = lng)
+    }
+
     private fun serializeHistory(history: List<SharedTransferRecord>): String {
         val arr = JSONArray()
         history.take(40).forEach { rec ->
@@ -506,6 +544,13 @@ object AppPreferences {
                     put("src", rec.parsed.sourceProvider.name)
                     put("kind", rec.parsed.kind.name)
                     put("title", rec.parsed.title)
+                    rec.parsed.origin?.let { put("origin", serializeWaypoint(it)) }
+                    rec.parsed.destination?.let { put("dest", serializeWaypoint(it)) }
+                    if (rec.parsed.waypoints.isNotEmpty()) {
+                        put("waypoints", JSONArray().apply {
+                            rec.parsed.waypoints.forEach { put(serializeWaypoint(it)) }
+                        })
+                    }
                     rec.parsed.primaryLat?.let { put("lat", it) }
                     rec.parsed.primaryLng?.let { put("lng", it) }
                     put("target", rec.targetProvider.name)
@@ -525,6 +570,14 @@ object AppPreferences {
             buildList {
                 for (i in 0 until arr.length()) {
                     val o = arr.optJSONObject(i) ?: continue
+                    val waypointsJson = o.optJSONArray("waypoints")
+                    val waypoints = if (waypointsJson != null) {
+                        (0 until waypointsJson.length()).mapNotNull { idx ->
+                            parseWaypoint(waypointsJson.optJSONObject(idx))
+                        }
+                    } else {
+                        emptyList()
+                    }
                     val parsed = ParsedMapLink(
                         rawInput = o.optString("raw", ""),
                         extractedUrl = o.optString("url", "").takeIf { it.isNotBlank() },
@@ -532,8 +585,11 @@ object AppPreferences {
                         sourceProvider = runCatching { MapProvider.valueOf(o.optString("src")) }.getOrDefault(MapProvider.UNKNOWN),
                         kind = runCatching { LinkKind.valueOf(o.optString("kind")) }.getOrDefault(LinkKind.UNKNOWN),
                         title = o.optString("title", "Điểm đến"),
-                        primaryLat = if (o.has("lat")) o.optDouble("lat") else null,
-                        primaryLng = if (o.has("lng")) o.optDouble("lng") else null
+                        origin = parseWaypoint(o.optJSONObject("origin")),
+                        destination = parseWaypoint(o.optJSONObject("dest")),
+                        waypoints = waypoints,
+                        primaryLat = if (o.has("lat") && !o.isNull("lat")) o.optDouble("lat") else null,
+                        primaryLng = if (o.has("lng") && !o.isNull("lng")) o.optDouble("lng") else null
                     )
                     add(
                         SharedTransferRecord(

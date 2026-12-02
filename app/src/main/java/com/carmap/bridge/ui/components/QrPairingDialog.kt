@@ -21,9 +21,11 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.QrCode2
+import androidx.compose.material.icons.rounded.WifiOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -34,6 +36,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -53,6 +56,15 @@ import com.carmap.bridge.ui.theme.LocalCockpitAccents
 import com.carmap.bridge.util.PairingCodeHelper
 import com.carmap.bridge.util.ParsedPairingCode
 import com.carmap.bridge.util.QrCodeMatrix
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+
+private data class BoxQrPayloadState(
+    val loaded: Boolean = false,
+    val localIp: String? = null,
+    val pairingUri: String? = null,
+    val qrMatrix: Array<BooleanArray>? = null
+)
 
 @Composable
 fun BoxQrPairingDialog(
@@ -62,16 +74,23 @@ fun BoxQrPairingDialog(
 ) {
     val context = LocalContext.current
     val accents = LocalCockpitAccents.current
-    val localIp = remember { LanBroadcastHelper.localIpv4Address() ?: "192.168.1.10" }
-    val pairingUri = remember(boxName, pin, localIp) {
-        PairingCodeHelper.buildPairingUri(
-            boxId = BridgeRepository.deviceInstanceId,
-            boxName = boxName,
-            host = localIp,
-            pin = pin
-        )
+    val qrState by produceState(initialValue = BoxQrPayloadState(), key1 = boxName, key2 = pin) {
+        value = withContext(Dispatchers.IO) {
+            val ip = LanBroadcastHelper.localIpv4Address()
+            if (ip == null) {
+                BoxQrPayloadState(loaded = true, localIp = null)
+            } else {
+                val uri = PairingCodeHelper.buildPairingUri(
+                    boxId = BridgeRepository.deviceInstanceId,
+                    boxName = boxName,
+                    host = ip,
+                    pin = pin
+                )
+                val matrix = QrCodeMatrix.encode(uri)
+                BoxQrPayloadState(loaded = true, localIp = ip, pairingUri = uri, qrMatrix = matrix)
+            }
+        }
     }
-    val qrMatrix = remember(pairingUri) { QrCodeMatrix.encode(pairingUri) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -90,70 +109,122 @@ fun BoxQrPairingDialog(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                if (qrMatrix != null) {
+                if (!qrState.loaded) {
                     Box(
                         modifier = Modifier
                             .size(204.dp)
                             .clip(RoundedCornerShape(16.dp))
-                            .background(Color.White)
-                            .padding(12.dp),
+                            .background(MaterialTheme.colorScheme.surfaceVariant),
                         contentAlignment = Alignment.Center
                     ) {
-                        Canvas(modifier = Modifier.size(180.dp)) {
-                            val n = qrMatrix.size
-                            val cell = size.width / n
-                            for (r in 0 until n) {
-                                for (c in 0 until n) {
-                                    if (qrMatrix[r][c]) {
-                                        drawRect(
-                                            color = Color.Black,
-                                            topLeft = Offset(c * cell, r * cell),
-                                            size = Size(cell + 0.5f, cell + 0.5f)
-                                        )
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(28.dp),
+                            color = accents.emerald
+                        )
+                    }
+                } else if (qrState.localIp == null) {
+                    Surface(
+                        shape = RoundedCornerShape(16.dp),
+                        color = accents.amberContainer,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(16.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.WifiOff,
+                                contentDescription = null,
+                                tint = accents.amber,
+                                modifier = Modifier.size(34.dp)
+                            )
+                            Text(
+                                text = "Box chưa kết nối Wi-Fi/Hotspot",
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                textAlign = TextAlign.Center
+                            )
+                            Text(
+                                text = "Hãy bật Wi-Fi hoặc Phát Hotspot từ điện thoại cho Box kết nối trước khi tạo mã QR ghép LAN.",
+                                fontSize = 11.5.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                textAlign = TextAlign.Center
+                            )
+                        }
+                    }
+                } else {
+                    val qrMatrix = qrState.qrMatrix
+                    if (qrMatrix != null) {
+                        Box(
+                            modifier = Modifier
+                                .size(204.dp)
+                                .clip(RoundedCornerShape(16.dp))
+                                .background(Color.White)
+                                .padding(12.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Canvas(modifier = Modifier.size(180.dp)) {
+                                val n = qrMatrix.size
+                                val cell = size.width / n
+                                for (r in 0 until n) {
+                                    for (c in 0 until n) {
+                                        if (qrMatrix[r][c]) {
+                                            drawRect(
+                                                color = Color.Black,
+                                                topLeft = Offset(c * cell, r * cell),
+                                                size = Size(cell + 0.5f, cell + 0.5f)
+                                            )
+                                        }
                                     }
                                 }
                             }
                         }
                     }
-                }
-                Surface(
-                    shape = RoundedCornerShape(12.dp),
-                    color = MaterialTheme.colorScheme.surfaceVariant,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Column(
-                        modifier = Modifier.padding(10.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant,
+                        modifier = Modifier.fillMaxWidth()
                     ) {
-                        Text(
-                            text = "$boxName · $localIp",
-                            fontSize = 12.5.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.onSurface
-                        )
-                        Text(
-                            text = "PIN: ${pin.ifBlank { "Không dùng" }}",
-                            fontSize = 11.5.sp,
-                            color = accents.emerald,
-                            fontWeight = FontWeight.SemiBold
-                        )
+                        Column(
+                            modifier = Modifier.padding(10.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally
+                        ) {
+                            Text(
+                                text = "$boxName · ${qrState.localIp}",
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = "PIN: ${pin.ifBlank { "Không dùng" }}",
+                                fontSize = 11.5.sp,
+                                color = accents.emerald,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
                     }
+                    Text(
+                        text = "Mở CarBridge trên điện thoại → bấm nút QR để quét trực tiếp bằng camera và ghép ngay trong 1 giây.",
+                        fontSize = 11.5.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = TextAlign.Center
+                    )
                 }
-                Text(
-                    text = "Mở CarBridge trên điện thoại → bấm nút QR để quét trực tiếp bằng camera và ghép ngay trong 1 giây.",
-                    fontSize = 11.5.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    textAlign = TextAlign.Center
-                )
             }
         },
         confirmButton = {
+            val uriToCopy = qrState.pairingUri
             Button(
                 onClick = {
-                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                    cm?.setPrimaryClip(ClipData.newPlainText("CarBridge Pair", pairingUri))
-                    Toast.makeText(context, "Đã chép mã ghép nhanh", Toast.LENGTH_SHORT).show()
+                    if (uriToCopy != null) {
+                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                        cm?.setPrimaryClip(ClipData.newPlainText("CarBridge Pair", uriToCopy))
+                        Toast.makeText(context, "Đã chép mã ghép nhanh", Toast.LENGTH_SHORT).show()
+                    }
                 },
+                enabled = uriToCopy != null,
                 colors = ButtonDefaults.buttonColors(
                     containerColor = accents.emerald,
                     contentColor = Color(0xFF042116)

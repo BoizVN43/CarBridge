@@ -36,6 +36,7 @@ import java.net.InetSocketAddress
 import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.net.Socket
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
@@ -139,6 +140,8 @@ class BoxServerTransport(
     private val onFilePinCheck: (pin: String) -> Boolean = { true },
     private val onFileReceived: suspend (fileName: String, mimeType: String, file: File, pin: String, remoteIp: String) -> Pair<Boolean, String> = { _, _, _, _, _ -> false to "Chưa hỗ trợ nhận tệp" }
 ) {
+    private val transportLock = Any()
+    private val pinFailures = ConcurrentHashMap<String, Pair<Int, Long>>()
     private var serverSocket: ServerSocket? = null
     private var udpBeaconSocket: DatagramSocket? = null
     private var udpProbeSocket: DatagramSocket? = null
@@ -151,100 +154,104 @@ class BoxServerTransport(
     private val fileTransferSemaphore = Semaphore(2)
 
     fun start() {
-        if (serverJob?.isActive == true) return
-        scope.launch(Dispatchers.IO) {
-            acquireMulticastLock()
-            registerNsd()
-        }
+        synchronized(transportLock) {
+            if (serverJob?.isActive == true) return
+            scope.launch(Dispatchers.IO) {
+                acquireMulticastLock()
+                registerNsd()
+            }
 
-        // TCP Accept loop with automatic recovery if network interface resets
-        serverJob = scope.launch(Dispatchers.IO) {
-            while (isActive) {
-                runCatching {
-                    val ss = ServerSocket().apply {
-                        reuseAddress = true
-                        bind(InetSocketAddress(BoxNetworkConstants.TCP_PORT))
-                    }
-                    serverSocket = ss
-                    while (isActive && !ss.isClosed) {
-                        val client = ss.accept()
-                        launch {
-                            runCatching { handleClient(client) }
-                                .onFailure { Log.w(BoxNetworkConstants.TAG, "Client handler error: ${it.message}") }
+            // TCP Accept loop with automatic recovery if network interface resets
+            serverJob = scope.launch(Dispatchers.IO) {
+                while (isActive) {
+                    runCatching {
+                        val ss = ServerSocket().apply {
+                            reuseAddress = true
+                            bind(InetSocketAddress(BoxNetworkConstants.TCP_PORT))
                         }
-                    }
-                }.onFailure {
-                    if (isActive) {
-                        Log.w(BoxNetworkConstants.TAG, "TCP server restarting: ${it.message}")
-                    }
-                }
-                runCatching { serverSocket?.close() }
-                serverSocket = null
-                if (isActive) delay(1500L)
-            }
-        }
-
-        // Periodic UDP Beacon across all active subnet broadcasts + 255.255.255.255
-        beaconJob = scope.launch(Dispatchers.IO) {
-            while (isActive) {
-                runCatching {
-                    val ds = DatagramSocket().apply { broadcast = true }
-                    udpBeaconSocket = ds
-                    while (isActive && !ds.isClosed) {
-                        sendBeacon(ds, null)
-                        delay(2000L)
-                    }
-                }.onFailure {
-                    Log.w(BoxNetworkConstants.TAG, "UDP beacon restarting: ${it.message}")
-                }
-                runCatching { udpBeaconSocket?.close() }
-                udpBeaconSocket = null
-                if (isActive) delay(1500L)
-            }
-        }
-
-        // Active Probe Responder: instant <20ms reply when phone sends CARMAP_PROBE
-        probeJob = scope.launch(Dispatchers.IO) {
-            while (isActive) {
-                runCatching {
-                    val ds = DatagramSocket(null).apply {
-                        reuseAddress = true
-                        broadcast = true
-                        bind(InetSocketAddress(BoxNetworkConstants.UDP_PROBE_PORT))
-                    }
-                    udpProbeSocket = ds
-                    val buf = ByteArray(512)
-                    while (isActive && !ds.isClosed) {
-                        val dp = DatagramPacket(buf, buf.size)
-                        ds.receive(dp)
-                        val msg = String(dp.data, 0, dp.length, Charsets.UTF_8)
-                        if (msg.contains("CARMAP_PROBE")) {
-                            val senderIp = dp.address
-                            if (senderIp != null) {
-                                sendBeacon(ds, senderIp)
+                        serverSocket = ss
+                        while (isActive && !ss.isClosed) {
+                            val client = ss.accept()
+                            launch {
+                                runCatching { handleClient(client) }
+                                    .onFailure { Log.w(BoxNetworkConstants.TAG, "Client handler error: ${it.message}") }
                             }
                         }
+                    }.onFailure {
+                        if (isActive) {
+                            Log.w(BoxNetworkConstants.TAG, "TCP server restarting: ${it.message}")
+                        }
                     }
-                }.onFailure {
-                    if (isActive) {
-                        Log.w(BoxNetworkConstants.TAG, "UDP probe listener restarting: ${it.message}")
-                    }
+                    runCatching { serverSocket?.close() }
+                    serverSocket = null
+                    if (isActive) delay(1500L)
                 }
-                runCatching { udpProbeSocket?.close() }
-                udpProbeSocket = null
-                if (isActive) delay(1500L)
+            }
+
+            // Periodic UDP Beacon across all active subnet broadcasts + 255.255.255.255
+            beaconJob = scope.launch(Dispatchers.IO) {
+                while (isActive) {
+                    runCatching {
+                        val ds = DatagramSocket().apply { broadcast = true }
+                        udpBeaconSocket = ds
+                        while (isActive && !ds.isClosed) {
+                            sendBeacon(ds, null)
+                            delay(2000L)
+                        }
+                    }.onFailure {
+                        Log.w(BoxNetworkConstants.TAG, "UDP beacon restarting: ${it.message}")
+                    }
+                    runCatching { udpBeaconSocket?.close() }
+                    udpBeaconSocket = null
+                    if (isActive) delay(1500L)
+                }
+            }
+
+            // Active Probe Responder: instant <20ms reply when phone sends CARMAP_PROBE
+            probeJob = scope.launch(Dispatchers.IO) {
+                while (isActive) {
+                    runCatching {
+                        val ds = DatagramSocket(null).apply {
+                            reuseAddress = true
+                            broadcast = true
+                            bind(InetSocketAddress(BoxNetworkConstants.UDP_PROBE_PORT))
+                        }
+                        udpProbeSocket = ds
+                        val buf = ByteArray(512)
+                        while (isActive && !ds.isClosed) {
+                            val dp = DatagramPacket(buf, buf.size)
+                            ds.receive(dp)
+                            val msg = String(dp.data, 0, dp.length, Charsets.UTF_8)
+                            if (msg.contains("CARMAP_PROBE")) {
+                                val senderIp = dp.address
+                                if (senderIp != null) {
+                                    sendBeacon(ds, senderIp)
+                                }
+                            }
+                        }
+                    }.onFailure {
+                        if (isActive) {
+                            Log.w(BoxNetworkConstants.TAG, "UDP probe listener restarting: ${it.message}")
+                        }
+                    }
+                    runCatching { udpProbeSocket?.close() }
+                    udpProbeSocket = null
+                    if (isActive) delay(1500L)
+                }
             }
         }
     }
 
-    fun sendImmediateBeaconBurst() {
+    fun sendImmediateBeaconBurst(reRegisterNsd: Boolean = true) {
         scope.launch(Dispatchers.IO) {
             runCatching {
                 val ds = udpBeaconSocket ?: DatagramSocket().apply { broadcast = true }
                 sendBeacon(ds, null)
                 if (ds !== udpBeaconSocket) ds.close()
             }
-            reRegisterNsd()
+            if (reRegisterNsd) {
+                reRegisterNsd()
+            }
         }
     }
 
@@ -294,12 +301,28 @@ class BoxServerTransport(
             if (msgType == "FILE_TRANSFER") {
                 val pin = json.optString("pin", "")
                 val rawName = json.optString("fileName", "carbridge_file.bin")
-                val safeName = rawName.replace(Regex("[^A-Za-z0-9._-]"), "_").ifBlank { "file.bin" }
+                val safeName = File(rawName).name
+                    .replace(Regex("[^A-Za-z0-9._-]"), "_")
+                    .trimStart('.')
+                    .ifBlank { "file.bin" }
                 val mimeType = json.optString("mimeType", "application/octet-stream")
                 val fileSize = json.optLong("fileSize", -1L)
                 val remoteIp = s.inetAddress?.hostAddress ?: "LAN"
 
+                val blockedSecs = isPinBlocked(remoteIp)
+                if (blockedSecs > 0L) {
+                    val err = JSONObject().apply {
+                        put("ok", false)
+                        put("message", "Nhập sai PIN quá 5 lần, thử lại sau ${blockedSecs}s")
+                    }.toString()
+                    writer.write(err)
+                    writer.newLine()
+                    writer.flush()
+                    return
+                }
+
                 if (!onFilePinCheck(pin)) {
+                    recordPinFailure(remoteIp)
                     val err = JSONObject().apply {
                         put("ok", false)
                         put("message", "Sai mã PIN ghép nối")
@@ -309,6 +332,7 @@ class BoxServerTransport(
                     writer.flush()
                     return
                 }
+                clearPinFailures(remoteIp)
 
                 if (fileSize <= 0L || fileSize > 180L * 1024L * 1024L) {
                     val err = JSONObject().apply {
@@ -334,7 +358,7 @@ class BoxServerTransport(
 
                 try {
                     val dir = File(context.cacheDir, "received_files").apply { mkdirs() }
-                    val outFile = File(dir, safeName)
+                    val outFile = File(dir, "${System.currentTimeMillis()}_$safeName")
                     var remaining = fileSize
                     val buf = ByteArray(32 * 1024)
                     outFile.outputStream().buffered(32 * 1024).use { out ->
@@ -380,7 +404,20 @@ class BoxServerTransport(
                 }.getOrDefault(BridgeAction.MAP)
             )
             val remoteIp = s.inetAddress?.hostAddress ?: "LAN"
-            val (ok, message) = onPacketReceived(packet, remoteIp)
+            val (ok, message) = if (packet.action != BridgeAction.PING && isPinBlocked(remoteIp) > 0L) {
+                val secs = isPinBlocked(remoteIp)
+                false to "Nhập sai PIN quá 5 lần, thử lại sau ${secs}s"
+            } else {
+                val res = onPacketReceived(packet, remoteIp)
+                if (packet.action != BridgeAction.PING) {
+                    if (res.first) {
+                        clearPinFailures(remoteIp)
+                    } else if (res.second.contains("Sai mã PIN", ignoreCase = true)) {
+                        recordPinFailure(remoteIp)
+                    }
+                }
+                res
+            }
             val resp = JSONObject().apply {
                 put("ok", ok)
                 put("boxName", boxNameProvider())
@@ -390,6 +427,32 @@ class BoxServerTransport(
             writer.newLine()
             writer.flush()
         }
+    }
+
+    private fun isPinBlocked(remoteIp: String): Long {
+        val now = System.currentTimeMillis()
+        val entry = pinFailures[remoteIp] ?: return 0L
+        if (entry.first >= 5 && entry.second > now) {
+            return ((entry.second - now) / 1000L).coerceAtLeast(1L)
+        }
+        if (entry.second in 1L..now) {
+            pinFailures.remove(remoteIp)
+        }
+        return 0L
+    }
+
+    private fun recordPinFailure(remoteIp: String) {
+        val now = System.currentTimeMillis()
+        pinFailures.compute(remoteIp) { _, prev ->
+            val prevCount = if (prev != null && (prev.second == 0L || prev.second > now)) prev.first else 0
+            val nextCount = prevCount + 1
+            val lockUntil = if (nextCount >= 5) now + 60_000L else 0L
+            nextCount to lockUntil
+        }
+    }
+
+    private fun clearPinFailures(remoteIp: String) {
+        pinFailures.remove(remoteIp)
     }
 
     private fun readHeaderLine(input: InputStream): String? {
@@ -431,21 +494,24 @@ class BoxServerTransport(
     }
 
     fun stop() {
-        serverJob?.cancel()
-        beaconJob?.cancel()
-        probeJob?.cancel()
-        val ss = serverSocket
-        val bs = udpBeaconSocket
-        val ps = udpProbeSocket
-        val reg = regListener
-        val mgr = nsdManager
-        val lock = multicastLock
-        serverSocket = null
-        udpBeaconSocket = null
-        udpProbeSocket = null
-        regListener = null
-        multicastLock = null
-        kotlinx.coroutines.CoroutineScope(Dispatchers.IO).launch {
+        synchronized(transportLock) {
+            serverJob?.cancel()
+            beaconJob?.cancel()
+            probeJob?.cancel()
+            serverJob = null
+            beaconJob = null
+            probeJob = null
+            val ss = serverSocket
+            val bs = udpBeaconSocket
+            val ps = udpProbeSocket
+            val reg = regListener
+            val mgr = nsdManager
+            val lock = multicastLock
+            serverSocket = null
+            udpBeaconSocket = null
+            udpProbeSocket = null
+            regListener = null
+            multicastLock = null
             runCatching { ss?.close() }
             runCatching { bs?.close() }
             runCatching { ps?.close() }
@@ -519,71 +585,105 @@ class PhoneDiscoveryAndClient(
         }
     }
 
-    fun startDiscovery(enableBle: Boolean = true) {
+    fun pruneBleCache(maxAgeMs: Long = 120_000L) {
+        bleClient.pruneStaleCache(maxAgeMs)
+    }
+
+    fun startDiscovery(enableLan: Boolean = true, enableBle: Boolean = true) {
         discoveryActive.set(true)
         val gen = discoveryGeneration.incrementAndGet()
         scope.launch(Dispatchers.IO) {
             if (!discoveryActive.get() || discoveryGeneration.get() != gen) return@launch
-            acquireMulticastLock()
-            if (enableBle && discoveryActive.get() && discoveryGeneration.get() == gen) {
+            if (enableBle) {
                 bleClient.startScan(balancedMode = false)
+            } else {
+                bleClient.stopScan()
             }
-            if (discoveryActive.get() && discoveryGeneration.get() == gen) {
+            if (!discoveryActive.get() || discoveryGeneration.get() != gen) return@launch
+            if (enableLan) {
+                acquireMulticastLock()
                 startNsdDiscovery()
                 sendActiveProbe()
+            } else {
+                stopLanDiscoveryOnly()
             }
         }
-        synchronized(discoveryLock) {
-            if (udpListenJob?.isActive == true) return
-            udpListenJob = scope.launch(Dispatchers.IO) {
-                while (isActive && discoveryActive.get()) {
-                    runCatching {
-                        val ds = DatagramSocket(null).apply {
-                            reuseAddress = true
-                            broadcast = true
-                            bind(InetSocketAddress(BoxNetworkConstants.UDP_DISCOVERY_PORT))
+        if (enableLan) {
+            synchronized(discoveryLock) {
+                if (udpListenJob?.isActive == true) return
+                udpListenJob = scope.launch(Dispatchers.IO) {
+                    while (isActive && discoveryActive.get()) {
+                        runCatching {
+                            val ds = DatagramSocket(null).apply {
+                                reuseAddress = true
+                                broadcast = true
+                                bind(InetSocketAddress(BoxNetworkConstants.UDP_DISCOVERY_PORT))
+                            }
+                            synchronized(discoveryLock) {
+                                if (!discoveryActive.get()) {
+                                    runCatching { ds.close() }
+                                    return@launch
+                                }
+                                udpSocket = ds
+                            }
+                            val buf = ByteArray(1024)
+                            while (isActive && !ds.isClosed && discoveryActive.get()) {
+                                val dp = DatagramPacket(buf, buf.size)
+                                ds.receive(dp)
+                                val msg = String(dp.data, 0, dp.length, Charsets.UTF_8)
+                                val json = runCatching { JSONObject(msg) }.getOrNull() ?: continue
+                                if (json.optString("type") == "CARMAP_BOX_BEACON") {
+                                    val host = dp.address?.hostAddress ?: continue
+                                    val boxId = json.optString("id", host)
+                                    if (boxId == selfInstanceIdProvider() || LanBroadcastHelper.isLocalDeviceIp(host)) continue
+                                    onBoxFound(
+                                        DiscoveredBox(
+                                            id = boxId,
+                                            name = json.optString("name", "Android Box"),
+                                            host = host,
+                                            port = json.optInt("port", BoxNetworkConstants.TCP_PORT),
+                                            isLocalDemo = host == "127.0.0.1"
+                                        )
+                                    )
+                                }
+                            }
+                        }.onFailure {
+                            if (isActive && discoveryActive.get()) {
+                                Log.w(BoxNetworkConstants.TAG, "UDP discovery restarting: ${it.message}")
+                            }
                         }
                         synchronized(discoveryLock) {
-                            if (!discoveryActive.get()) {
-                                runCatching { ds.close() }
-                                return@launch
-                            }
-                            udpSocket = ds
+                            runCatching { udpSocket?.close() }
+                            udpSocket = null
                         }
-                        val buf = ByteArray(1024)
-                        while (isActive && !ds.isClosed && discoveryActive.get()) {
-                            val dp = DatagramPacket(buf, buf.size)
-                            ds.receive(dp)
-                            val msg = String(dp.data, 0, dp.length, Charsets.UTF_8)
-                            val json = runCatching { JSONObject(msg) }.getOrNull() ?: continue
-                            if (json.optString("type") == "CARMAP_BOX_BEACON") {
-                                val host = dp.address?.hostAddress ?: continue
-                                val boxId = json.optString("id", host)
-                                if (boxId == selfInstanceIdProvider() || LanBroadcastHelper.isLocalDeviceIp(host)) continue
-                                onBoxFound(
-                                    DiscoveredBox(
-                                        id = boxId,
-                                        name = json.optString("name", "Android Box"),
-                                        host = host,
-                                        port = json.optInt("port", BoxNetworkConstants.TCP_PORT),
-                                        isLocalDemo = host == "127.0.0.1"
-                                    )
-                                )
-                            }
-                        }
-                    }.onFailure {
-                        if (isActive && discoveryActive.get()) {
-                            Log.w(BoxNetworkConstants.TAG, "UDP discovery restarting: ${it.message}")
-                        }
+                        if (isActive && discoveryActive.get()) delay(1500L)
                     }
-                    synchronized(discoveryLock) {
-                        runCatching { udpSocket?.close() }
-                        udpSocket = null
-                    }
-                    if (isActive && discoveryActive.get()) delay(1500L)
                 }
             }
+        } else {
+            stopLanDiscoveryOnly()
         }
+    }
+
+    private fun stopLanDiscoveryOnly() {
+        val us: DatagramSocket?
+        val dl: NsdManager.DiscoveryListener?
+        val mgr: NsdManager?
+        val lock: WifiManager.MulticastLock?
+        synchronized(discoveryLock) {
+            udpListenJob?.cancel()
+            udpListenJob = null
+            us = udpSocket
+            dl = discoveryListener
+            mgr = nsdManager
+            lock = multicastLock
+            udpSocket = null
+            discoveryListener = null
+            multicastLock = null
+        }
+        runCatching { us?.close() }
+        runCatching { dl?.let { mgr?.stopServiceDiscovery(it) } }
+        runCatching { if (lock?.isHeld == true) lock.release() }
     }
 
     fun sendActiveProbe(extraUnicastHosts: List<String> = emptyList()) {
@@ -689,33 +789,38 @@ class PhoneDiscoveryAndClient(
             return
         }
         @Suppress("DEPRECATION")
-        mgr.resolveService(next, object : NsdManager.ResolveListener {
-            override fun onResolveFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {
-                nsdResolving.set(false)
-                resolveNextNsd(mgr)
-            }
-
-            override fun onServiceResolved(serviceInfo: NsdServiceInfo) {
-                @Suppress("DEPRECATION")
-                val hostAddr = serviceInfo.host
-                // Only accept IPv4 addresses; IPv6 link-local (fe80::) creates duplicate ghost devices
-                val host = if (hostAddr is Inet4Address) hostAddr.hostAddress else null
-                val attrId = serviceInfo.attributes?.get("id")?.toString(Charsets.UTF_8)
-                val resolvedId = attrId ?: "nsd-${serviceInfo.serviceName}"
-                if (!host.isNullOrBlank() && resolvedId != selfInstanceIdProvider() && !LanBroadcastHelper.isLocalDeviceIp(host)) {
-                    onBoxFound(
-                        DiscoveredBox(
-                            id = resolvedId,
-                            name = serviceInfo.serviceName,
-                            host = host,
-                            port = serviceInfo.port
-                        )
-                    )
+        runCatching {
+            mgr.resolveService(next, object : NsdManager.ResolveListener {
+                override fun onResolveFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {
+                    nsdResolving.set(false)
+                    resolveNextNsd(mgr)
                 }
-                nsdResolving.set(false)
-                resolveNextNsd(mgr)
-            }
-        })
+
+                override fun onServiceResolved(serviceInfo: NsdServiceInfo) {
+                    @Suppress("DEPRECATION")
+                    val hostAddr = serviceInfo.host
+                    // Only accept IPv4 addresses; IPv6 link-local (fe80::) creates duplicate ghost devices
+                    val host = if (hostAddr is Inet4Address) hostAddr.hostAddress else null
+                    val attrId = serviceInfo.attributes?.get("id")?.toString(Charsets.UTF_8)
+                    val resolvedId = attrId ?: "nsd-${serviceInfo.serviceName}"
+                    if (!host.isNullOrBlank() && resolvedId != selfInstanceIdProvider() && !LanBroadcastHelper.isLocalDeviceIp(host)) {
+                        onBoxFound(
+                            DiscoveredBox(
+                                id = resolvedId,
+                                name = serviceInfo.serviceName,
+                                host = host,
+                                port = serviceInfo.port
+                            )
+                        )
+                    }
+                    nsdResolving.set(false)
+                    resolveNextNsd(mgr)
+                }
+            })
+        }.onFailure {
+            nsdResolving.set(false)
+            resolveNextNsd(mgr)
+        }
     }
 
     fun refreshBleScan(enableBle: Boolean) {
@@ -817,7 +922,6 @@ class PhoneDiscoveryAndClient(
         val matchingLanById = discoveredBoxes.firstOrNull {
             it.channel == TransportChannel.LAN && it.id == primaryBox.id && it.host != primaryBox.host
         }
-        val anyLan = discoveredBoxes.firstOrNull { it.channel == TransportChannel.LAN }
         val rememberedLan = fallbackLanHost?.takeIf { it.isNotBlank() && it != "127.0.0.1" }?.let { host ->
             DiscoveredBox(
                 id = primaryBox.id,
@@ -850,7 +954,6 @@ class PhoneDiscoveryAndClient(
             }
             add(primaryBox)
             if (matchingLanById != null) add(matchingLanById)
-            if (anyLan != null && anyLan !in this) add(anyLan)
             if (rememberedLan != null) add(rememberedLan)
             if (bleCandidate != null && bleCandidate !in this) add(bleCandidate)
         }.distinctBy { "${it.channel}:${it.host}:${it.port}" }
@@ -962,7 +1065,7 @@ class PhoneDiscoveryAndClient(
             Socket().use { socket ->
                 socket.tcpNoDelay = true
                 socket.connect(InetSocketAddress(box.host, box.port), 2500)
-                socket.soTimeout = 30_000
+                socket.soTimeout = 60_000
                 val out = BufferedOutputStream(socket.getOutputStream(), 32 * 1024)
                 val reader = BufferedReader(InputStreamReader(socket.getInputStream(), Charsets.UTF_8))
 

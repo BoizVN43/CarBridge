@@ -304,8 +304,10 @@ object MediaLinkHelper {
         "tinyurl.com"
     )
 
+    private val googleMapsDomainRegex = Regex("""google\.[a-z.]+/maps""", RegexOption.IGNORE_CASE)
+
     fun isShortRedirectUrl(url: String): Boolean {
-        val host = runCatching { java.net.URI(url).host?.lowercase()?.removePrefix("www.") }.getOrNull()
+        val host = runCatching { Uri.parse(url.trim()).host?.lowercase()?.removePrefix("www.") }.getOrNull()
             ?: return false
         return host in shortRedirectHosts
     }
@@ -315,7 +317,7 @@ object MediaLinkHelper {
         return lower.contains("maps.google") ||
             lower.contains("maps.app.goo.gl") ||
             lower.contains("goo.gl/maps") ||
-            lower.contains("google.com/maps") ||
+            googleMapsDomainRegex.containsMatchIn(lower) ||
             lower.contains("waze.com") ||
             lower.contains("vietmap.vn") ||
             lower.contains("maps.apple.com")
@@ -344,7 +346,7 @@ object MediaLinkHelper {
     }
 
     fun toWebParsedRecord(rawText: String, url: String): ParsedMapLink {
-        val host = runCatching { java.net.URI(url).host?.removePrefix("www.") }.getOrNull().orEmpty()
+        val host = runCatching { Uri.parse(url.trim()).host?.removePrefix("www.") }.getOrNull().orEmpty()
         val firstLine = rawText.lines()
             .map { it.trim() }
             .firstOrNull { it.isNotBlank() && !it.startsWith("http", ignoreCase = true) }

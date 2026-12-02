@@ -31,6 +31,7 @@ import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.DirectionsCar
 import androidx.compose.material.icons.rounded.History
+import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.Layers
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.Navigation
@@ -38,6 +39,7 @@ import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.QrCode2
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material.icons.rounded.UploadFile
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -46,6 +48,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -59,8 +62,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.carmap.bridge.data.BridgeRepository
 import com.carmap.bridge.data.BridgeUiState
+import com.carmap.bridge.model.ConnectionMode
 import com.carmap.bridge.model.LinkKind
 import com.carmap.bridge.model.SharedTransferRecord
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import com.carmap.bridge.ui.components.BoxQrPairingDialog
 import com.carmap.bridge.ui.components.CockpitPill
 import com.carmap.bridge.ui.components.cockpitTextFieldColors
@@ -170,7 +176,10 @@ fun BoxDashboardScreen(
                                         .fillMaxWidth(),
                                     contentAlignment = Alignment.Center
                                 ) {
-                                    EmptyHistoryInline(adaptive)
+                                    EmptyHistoryInline(
+                                        adaptive = adaptive,
+                                        isSearchEmpty = searchQuery.isNotBlank()
+                                    )
                                 }
                             } else {
                                 LazyColumn(
@@ -225,7 +234,10 @@ fun BoxDashboardScreen(
                             color = MaterialTheme.colorScheme.surface,
                             border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
                         ) {
-                            EmptyHistoryInline(adaptive)
+                            EmptyHistoryInline(
+                                adaptive = adaptive,
+                                isSearchEmpty = searchQuery.isNotBlank()
+                            )
                         }
                     }
                 } else {
@@ -289,8 +301,11 @@ private fun BoxTopBar(
                     Spacer(Modifier.width(5.dp))
                     Text(
                         text = if (state.boxServiceRunning) {
-                            val bleLabel = if (state.bleAdvertising) " + BLE" else ""
-                            "Đang lắng nghe · LAN$bleLabel"
+                            when (state.connectionMode) {
+                                ConnectionMode.LAN_ONLY -> "Đang lắng nghe · LAN"
+                                ConnectionMode.BLE_ONLY -> "Đang lắng nghe · BLE"
+                                ConnectionMode.AUTO -> "Đang lắng nghe · LAN" + if (state.bleAdvertising) " + BLE" else ""
+                            }
                         } else "Đã tạm dừng lắng nghe",
                         fontSize = adaptive.sp(11.5f),
                         fontWeight = FontWeight.Medium,
@@ -355,8 +370,14 @@ private fun BoxStatusHeroCard(
     val heroBrush = remember(accents) {
         Brush.verticalGradient(listOf(accents.heroObsidianTop, accents.heroObsidian))
     }
-    val lanIp = remember(state.boxServiceRunning) {
-        com.carmap.bridge.network.LanBroadcastHelper.localIpv4Address()
+    val lanIp by produceState<String?>(
+        initialValue = null,
+        key1 = state.boxServiceRunning,
+        key2 = state.lastStatusBanner
+    ) {
+        value = withContext(Dispatchers.IO) {
+            com.carmap.bridge.network.LanBroadcastHelper.localIpv4Address()
+        }
     }
     val rootActive = state.rootModeEnabled && state.rootDetected
     val bgReady = canDrawOverlays || rootActive
@@ -593,7 +614,10 @@ private fun HistorySearchBar(query: String, onQueryChange: (String) -> Unit) {
 }
 
 @Composable
-private fun EmptyHistoryInline(adaptive: AdaptiveMetrics) {
+private fun EmptyHistoryInline(
+    adaptive: AdaptiveMetrics,
+    isSearchEmpty: Boolean = false
+) {
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -602,13 +626,17 @@ private fun EmptyHistoryInline(adaptive: AdaptiveMetrics) {
         verticalArrangement = Arrangement.spacedBy(4.dp)
     ) {
         Text(
-            text = "Chưa có điểm đến nào",
+            text = if (isSearchEmpty) "Không tìm thấy kết quả" else "Chưa có điểm đến nào",
             fontSize = adaptive.sp(13.5f),
             fontWeight = FontWeight.Bold,
             color = MaterialTheme.colorScheme.onSurface
         )
         Text(
-            text = "Chia sẻ vị trí từ Google Maps, Waze, Vietmap hoặc YouTube trên điện thoại để Box tự động mở ngay.",
+            text = if (isSearchEmpty) {
+                "Không có mục nào khớp với từ khóa tìm kiếm hiện tại."
+            } else {
+                "Chia sẻ vị trí từ Google Maps, Waze, Vietmap hoặc YouTube trên điện thoại để Box tự động mở ngay."
+            },
             fontSize = adaptive.sp(11.5f),
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
@@ -685,6 +713,8 @@ private fun HistoryItemRow(
                     Icon(
                         imageVector = when (rec.parsed.kind) {
                             LinkKind.MEDIA -> Icons.Rounded.MusicNote
+                            LinkKind.WEB -> Icons.Rounded.Language
+                            LinkKind.FILE -> Icons.Rounded.UploadFile
                             LinkKind.CLIPBOARD -> Icons.Rounded.ContentCopy
                             else -> Icons.Rounded.Navigation
                         },

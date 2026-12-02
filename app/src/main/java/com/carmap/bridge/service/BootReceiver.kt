@@ -7,7 +7,9 @@ import android.bluetooth.BluetoothDevice
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.os.Build
 import android.os.SystemClock
+import android.provider.Settings
 import android.util.Log
 import com.carmap.bridge.MainActivity
 import com.carmap.bridge.data.AppPreferences
@@ -64,7 +66,7 @@ class BootReceiver : BroadcastReceiver() {
                 AppPreferences.isRootModeEnabledForBoot(context)
 
             var uiLaunchedDirectly = false
-            if (shouldLaunchUi) {
+            if (shouldLaunchUi && (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q || Settings.canDrawOverlays(context))) {
                 uiLaunchedDirectly = runCatching {
                     val launchIntent = Intent(context, MainActivity::class.java).apply {
                         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)

@@ -24,33 +24,39 @@ import kotlinx.coroutines.launch
 class BoxWatchdogJobService : JobService() {
 
     override fun onStartJob(params: JobParameters?): Boolean {
-        runCatching {
-            if (AppPreferences.shouldAutoStartOnBoot(this)) {
-                runCatching { BridgeRepository.init(this) }
-                if (!BoxReceiverService.isRunning) {
-                    val trigger = when (params?.jobId) {
-                        JOB_ID_NETWORK -> "NET_WAKE"
-                        JOB_ID_IMMEDIATE -> "RECOVERY"
-                        else -> "WATCHDOG"
-                    }
-                    Log.i("CarBridgeWatchdog", "Restarting BoxReceiverService ($trigger)")
-                    val startOk = runCatching {
-                        BoxReceiverService.start(this)
-                        AppPreferences.recordBootAutoStart(this, trigger)
-                        true
-                    }.getOrDefault(false)
-                    if (!startOk && AppPreferences.isRootModeEnabledForBoot(this)) {
-                        val appCtx = applicationContext
-                        CoroutineScope(Dispatchers.IO).launch {
-                            if (RootHelper.startBoxServiceViaRoot(appCtx.packageName)) {
-                                AppPreferences.recordBootAutoStart(appCtx, "$trigger·Root")
-                            }
+        if (!AppPreferences.shouldAutoStartOnBoot(this)) {
+            jobFinished(params, false)
+            return false
+        }
+        runCatching { BridgeRepository.init(this) }
+        if (!BoxReceiverService.isRunning) {
+            val trigger = when (params?.jobId) {
+                JOB_ID_NETWORK -> "NET_WAKE"
+                JOB_ID_IMMEDIATE -> "RECOVERY"
+                else -> "WATCHDOG"
+            }
+            Log.i("CarBridgeWatchdog", "Restarting BoxReceiverService ($trigger)")
+            val startOk = runCatching {
+                BoxReceiverService.start(this)
+                AppPreferences.recordBootAutoStart(this, trigger)
+                true
+            }.getOrDefault(false)
+            if (!startOk && AppPreferences.isRootModeEnabledForBoot(this)) {
+                val appCtx = applicationContext
+                CoroutineScope(Dispatchers.IO).launch {
+                    try {
+                        if (RootHelper.startBoxServiceViaRoot(appCtx.packageName)) {
+                            AppPreferences.recordBootAutoStart(appCtx, "$trigger·Root")
                         }
+                        schedule(appCtx, includeNetworkWake = !BoxReceiverService.isRunning)
+                    } finally {
+                        jobFinished(params, false)
                     }
                 }
-                schedule(this)
+                return true
             }
         }
+        schedule(this, includeNetworkWake = !BoxReceiverService.isRunning)
         jobFinished(params, false)
         return false
     }
@@ -62,7 +68,7 @@ class BoxWatchdogJobService : JobService() {
         private const val JOB_ID_NETWORK = 48300
         private const val JOB_ID_IMMEDIATE = 48301
 
-        fun schedule(context: Context) {
+        fun schedule(context: Context, includeNetworkWake: Boolean = !BoxReceiverService.isRunning) {
             runCatching {
                 val scheduler = context.getSystemService(Context.JOB_SCHEDULER_SERVICE) as? JobScheduler ?: return
                 val component = ComponentName(context, BoxWatchdogJobService::class.java)
@@ -73,13 +79,17 @@ class BoxWatchdogJobService : JobService() {
                         .build()
                     scheduler.schedule(periodicInfo)
                 }
-                if (scheduler.getPendingJob(JOB_ID_NETWORK) == null) {
-                    val netInfo = JobInfo.Builder(JOB_ID_NETWORK, component)
-                        .setPersisted(true)
-                        .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
-                        .setMinimumLatency(3_000L)
-                        .build()
-                    scheduler.schedule(netInfo)
+                if (includeNetworkWake) {
+                    if (scheduler.getPendingJob(JOB_ID_NETWORK) == null) {
+                        val netInfo = JobInfo.Builder(JOB_ID_NETWORK, component)
+                            .setPersisted(true)
+                            .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
+                            .setMinimumLatency(3_000L)
+                            .build()
+                        scheduler.schedule(netInfo)
+                    }
+                } else {
+                    scheduler.cancel(JOB_ID_NETWORK)
                 }
             }
         }

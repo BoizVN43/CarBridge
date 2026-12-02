@@ -46,6 +46,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -62,74 +63,71 @@ import com.carmap.bridge.ui.theme.LocalCockpitAccents
 
 class NavigationDispatchActivity : ComponentActivity() {
 
+    private data class NavHudData(
+        val title: String,
+        val kindLabel: String,
+        val sourceName: String,
+        val targetName: String,
+        val targetPkg: String,
+        val installed: Boolean,
+        val intentUri: String,
+        val resolvedUrl: String,
+        val origin: String?,
+        val destination: String?,
+        val waypoints: List<String>,
+        val coords: String?,
+        val senderName: String,
+        val remoteIp: String
+    )
+
+    private val hudDataState = mutableStateOf<NavHudData?>(null)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         BridgeRepository.init(this)
-        renderIntent(intent)
-    }
-
-    override fun onNewIntent(intent: Intent) {
-        super.onNewIntent(intent)
-        setIntent(intent)
-        renderIntent(intent)
-    }
-
-    private fun renderIntent(intent: Intent) {
-        val title = intent.getStringExtra(EXTRA_TITLE).orEmpty()
-        val kindLabel = intent.getStringExtra(EXTRA_KIND).orEmpty()
-        val sourceName = intent.getStringExtra(EXTRA_SOURCE).orEmpty()
-        val targetName = intent.getStringExtra(EXTRA_TARGET).orEmpty()
-        val targetPkg = intent.getStringExtra(EXTRA_TARGET_PKG).orEmpty()
-        val installed = intent.getBooleanExtra(EXTRA_INSTALLED, false)
-        val intentUri = intent.getStringExtra(EXTRA_INTENT_URI).orEmpty()
-        val resolvedUrl = intent.getStringExtra(EXTRA_RESOLVED_URL).orEmpty()
-        val origin = intent.getStringExtra(EXTRA_ORIGIN)
-        val destination = intent.getStringExtra(EXTRA_DESTINATION)
-        val waypoints = intent.getStringArrayListExtra(EXTRA_WAYPOINTS).orEmpty()
-        val coords = intent.getStringExtra(EXTRA_COORDS)
-        val senderName = intent.getStringExtra(EXTRA_SENDER).orEmpty()
-        val remoteIp = intent.getStringExtra(EXTRA_REMOTE_IP).orEmpty()
+        updateHudFromIntent(intent)
 
         setContent {
             val state by BridgeRepository.state.collectAsState()
+            val data = hudDataState.value ?: return@setContent
             CarMapTheme(themeMode = state.themeMode) {
                 CarBoxNavigationHud(
-                    title = title,
-                    kindLabel = kindLabel,
-                    sourceName = sourceName,
-                    targetName = targetName,
-                    targetPkg = targetPkg,
-                    isInstalled = installed,
-                    intentUri = intentUri,
-                    resolvedUrl = resolvedUrl,
-                    origin = origin,
-                    destination = destination,
-                    waypoints = waypoints,
-                    coords = coords,
-                    senderName = senderName,
-                    remoteIp = remoteIp,
+                    title = data.title,
+                    kindLabel = data.kindLabel,
+                    sourceName = data.sourceName,
+                    targetName = data.targetName,
+                    targetPkg = data.targetPkg,
+                    isInstalled = data.installed,
+                    intentUri = data.intentUri,
+                    resolvedUrl = data.resolvedUrl,
+                    origin = data.origin,
+                    destination = data.destination,
+                    waypoints = data.waypoints,
+                    coords = data.coords,
+                    senderName = data.senderName,
+                    remoteIp = data.remoteIp,
                     onLaunchNative = {
                         val ok = runCatching {
-                            val viewIntent = Intent(Intent.ACTION_VIEW, Uri.parse(intentUri)).apply {
+                            val viewIntent = Intent(Intent.ACTION_VIEW, Uri.parse(data.intentUri)).apply {
                                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                if (installed && targetPkg.isNotBlank()) setPackage(targetPkg)
+                                if (data.installed && data.targetPkg.isNotBlank()) setPackage(data.targetPkg)
                             }
                             startActivity(viewIntent)
                             true
                         }.getOrDefault(false)
-                        if (!ok && resolvedUrl.startsWith("http")) {
+                        if (!ok && data.resolvedUrl.startsWith("http")) {
                             runCatching {
-                                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(resolvedUrl)))
+                                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(data.resolvedUrl)))
                             }
                         }
                     },
                     onOpenBrowserFallback = {
-                        val fallbackUrl = if (resolvedUrl.startsWith("http")) {
-                            resolvedUrl
-                        } else if (!coords.isNullOrBlank()) {
-                            "https://www.openstreetmap.org/?mlat=${coords.substringBefore(",").trim()}&mlon=${coords.substringAfter(",").trim()}#map=16/${coords.replace(", ", "/")}"
+                        val fallbackUrl = if (data.resolvedUrl.startsWith("http")) {
+                            data.resolvedUrl
+                        } else if (!data.coords.isNullOrBlank()) {
+                            "https://www.openstreetmap.org/?mlat=${data.coords.substringBefore(",").trim()}&mlon=${data.coords.substringAfter(",").trim()}#map=16/${data.coords.replace(", ", "/")}"
                         } else {
-                            intentUri
+                            data.intentUri
                         }
                         runCatching {
                             startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(fallbackUrl)))
@@ -139,6 +137,31 @@ class NavigationDispatchActivity : ComponentActivity() {
                 )
             }
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        updateHudFromIntent(intent)
+    }
+
+    private fun updateHudFromIntent(intent: Intent) {
+        hudDataState.value = NavHudData(
+            title = intent.getStringExtra(EXTRA_TITLE).orEmpty(),
+            kindLabel = intent.getStringExtra(EXTRA_KIND).orEmpty(),
+            sourceName = intent.getStringExtra(EXTRA_SOURCE).orEmpty(),
+            targetName = intent.getStringExtra(EXTRA_TARGET).orEmpty(),
+            targetPkg = intent.getStringExtra(EXTRA_TARGET_PKG).orEmpty(),
+            installed = intent.getBooleanExtra(EXTRA_INSTALLED, false),
+            intentUri = intent.getStringExtra(EXTRA_INTENT_URI).orEmpty(),
+            resolvedUrl = intent.getStringExtra(EXTRA_RESOLVED_URL).orEmpty(),
+            origin = intent.getStringExtra(EXTRA_ORIGIN),
+            destination = intent.getStringExtra(EXTRA_DESTINATION),
+            waypoints = intent.getStringArrayListExtra(EXTRA_WAYPOINTS).orEmpty(),
+            coords = intent.getStringExtra(EXTRA_COORDS),
+            senderName = intent.getStringExtra(EXTRA_SENDER).orEmpty(),
+            remoteIp = intent.getStringExtra(EXTRA_REMOTE_IP).orEmpty()
+        )
     }
 
     companion object {

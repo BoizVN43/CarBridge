@@ -36,8 +36,11 @@ import com.carmap.bridge.model.TransportChannel
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
@@ -45,6 +48,7 @@ import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.min
 import kotlin.math.pow
 import kotlin.math.roundToInt
@@ -154,6 +158,9 @@ class BleBoxServerTransport(
     private val rxBuffers = ConcurrentHashMap<String, ByteArrayOutputStream>()
     private val deviceMtus = ConcurrentHashMap<String, Int>()
     private val notifySignals = ConcurrentHashMap<String, CompletableDeferred<Int>>()
+    private val deviceAckMutexes = ConcurrentHashMap<String, Mutex>()
+    @Volatile
+    private var pendingAdvertiseParams: Triple<AdvertiseSettings, AdvertiseData, AdvertiseData>? = null
     var isAdvertising: Boolean = false
         private set
 
@@ -180,37 +187,6 @@ class BleBoxServerTransport(
         // Guard against duplicate start() calls leaking BluetoothGattServer / ADVERTISE_FAILED_ALREADY_STARTED
         if (gattServer != null || advertiseCallback != null) {
             stop()
-        }
-
-        runCatching {
-            val server = manager.openGattServer(context, gattCallback) ?: return
-            gattServer = server
-
-            val charData = BluetoothGattCharacteristic(
-                BleConstants.CHAR_DATA_UUID,
-                BluetoothGattCharacteristic.PROPERTY_WRITE or
-                    BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE or
-                    BluetoothGattCharacteristic.PROPERTY_NOTIFY,
-                BluetoothGattCharacteristic.PERMISSION_WRITE
-            ).apply {
-                addDescriptor(
-                    BluetoothGattDescriptor(
-                        BleConstants.CCCD_UUID,
-                        BluetoothGattDescriptor.PERMISSION_READ or BluetoothGattDescriptor.PERMISSION_WRITE
-                    )
-                )
-            }
-            dataCharacteristic = charData
-
-            val service = BluetoothGattService(
-                BleConstants.SERVICE_UUID,
-                BluetoothGattService.SERVICE_TYPE_PRIMARY
-            ).apply {
-                addCharacteristic(charData)
-            }
-            server.addService(service)
-        }.onFailure {
-            Log.w(BleConstants.TAG, "openGattServer failed: ${it.message}")
         }
 
         val bleAdvertiser = adapter.bluetoothLeAdvertiser
@@ -240,6 +216,54 @@ class BleBoxServerTransport(
             .addServiceData(ParcelUuid(BleConstants.SERVICE_UUID), shortBoxNameBytes)
             .build()
 
+        pendingAdvertiseParams = Triple(settings, data, scanResp)
+
+        val addedStarted = runCatching {
+            val server = manager.openGattServer(context, gattCallback) ?: return@runCatching false
+            gattServer = server
+
+            val charData = BluetoothGattCharacteristic(
+                BleConstants.CHAR_DATA_UUID,
+                BluetoothGattCharacteristic.PROPERTY_WRITE or
+                    BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE or
+                    BluetoothGattCharacteristic.PROPERTY_NOTIFY,
+                BluetoothGattCharacteristic.PERMISSION_WRITE
+            ).apply {
+                addDescriptor(
+                    BluetoothGattDescriptor(
+                        BleConstants.CCCD_UUID,
+                        BluetoothGattDescriptor.PERMISSION_READ or BluetoothGattDescriptor.PERMISSION_WRITE
+                    )
+                )
+            }
+            dataCharacteristic = charData
+
+            val service = BluetoothGattService(
+                BleConstants.SERVICE_UUID,
+                BluetoothGattService.SERVICE_TYPE_PRIMARY
+            ).apply {
+                addCharacteristic(charData)
+            }
+            server.addService(service)
+        }.onFailure {
+            Log.w(BleConstants.TAG, "openGattServer failed: ${it.message}")
+        }.getOrDefault(false)
+
+        if (!addedStarted) {
+            pendingAdvertiseParams = null
+            isAdvertising = false
+            onStatusChanged(false)
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    @Synchronized
+    private fun startAdvertisingAfterServiceAdded() {
+        val params = pendingAdvertiseParams ?: return
+        pendingAdvertiseParams = null
+        val bleAdvertiser = advertiser ?: return
+        if (gattServer == null || !BlePermissionsHelper.hasAdvertisePermission(context)) return
+
         val cb = object : AdvertiseCallback() {
             override fun onStartSuccess(settingsInEffect: AdvertiseSettings?) {
                 isAdvertising = true
@@ -253,7 +277,11 @@ class BleBoxServerTransport(
             }
         }
         advertiseCallback = cb
-        runCatching { bleAdvertiser.startAdvertising(settings, data, scanResp, cb) }
+        runCatching { bleAdvertiser.startAdvertising(params.first, params.second, params.third, cb) }
+            .onFailure {
+                isAdvertising = false
+                onStatusChanged(false)
+            }
     }
 
     private fun trimUtf8Bytes(text: String, maxBytes: Int): ByteArray {
@@ -272,6 +300,7 @@ class BleBoxServerTransport(
     @Synchronized
     fun stop() {
         isAdvertising = false
+        pendingAdvertiseParams = null
         onStatusChanged(false)
         if (BlePermissionsHelper.hasAdvertisePermission(context)) {
             runCatching { advertiseCallback?.let { advertiser?.stopAdvertising(it) } }
@@ -282,16 +311,32 @@ class BleBoxServerTransport(
         advertiseCallback = null
         advertiser = null
         gattServer = null
+        dataCharacteristic = null
+        notifySignals.values.forEach { it.cancel() }
+        notifySignals.clear()
+        deviceAckMutexes.clear()
         rxBuffers.clear()
         deviceMtus.clear()
     }
 
     private val gattCallback = object : BluetoothGattServerCallback() {
+        override fun onServiceAdded(status: Int, service: BluetoothGattService?) {
+            if (status == BluetoothGatt.GATT_SUCCESS && service?.uuid == BleConstants.SERVICE_UUID) {
+                startAdvertisingAfterServiceAdded()
+            } else {
+                Log.w(BleConstants.TAG, "onServiceAdded failed: status=$status")
+                pendingAdvertiseParams = null
+                isAdvertising = false
+                onStatusChanged(false)
+            }
+        }
+
         override fun onConnectionStateChange(device: BluetoothDevice, status: Int, newState: Int) {
             if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                 rxBuffers.remove(device.address)
                 deviceMtus.remove(device.address)
                 notifySignals.remove(device.address)?.cancel()
+                deviceAckMutexes.remove(device.address)
             }
         }
 
@@ -407,31 +452,34 @@ class BleBoxServerTransport(
 
     @SuppressLint("MissingPermission")
     private suspend fun sendAckChunks(device: BluetoothDevice, bytes: ByteArray) {
-        val server = gattServer ?: return
-        val charData = dataCharacteristic ?: return
-        if (!BlePermissionsHelper.hasConnectPermission(context)) return
+        val mutex = deviceAckMutexes.getOrPut(device.address) { Mutex() }
+        mutex.withLock {
+            val server = gattServer ?: return
+            val charData = dataCharacteristic ?: return
+            if (!BlePermissionsHelper.hasConnectPermission(context)) return
 
-        val maxChunk = ((deviceMtus[device.address] ?: 23) - 3).coerceAtLeast(20)
-        var offset = 0
-        while (offset < bytes.size) {
-            val end = min(offset + maxChunk, bytes.size)
-            val slice = bytes.copyOfRange(offset, end)
-            val sentSignal = CompletableDeferred<Int>()
-            notifySignals[device.address] = sentSignal
-            val ok = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                server.notifyCharacteristicChanged(device, charData, false, slice) == BluetoothStatusCodes.SUCCESS
-            } else {
-                @Suppress("DEPRECATION")
-                charData.value = slice
-                @Suppress("DEPRECATION")
-                server.notifyCharacteristicChanged(device, charData, false)
+            val maxChunk = ((deviceMtus[device.address] ?: 23) - 3).coerceAtLeast(20)
+            var offset = 0
+            while (offset < bytes.size) {
+                val end = min(offset + maxChunk, bytes.size)
+                val slice = bytes.copyOfRange(offset, end)
+                val sentSignal = CompletableDeferred<Int>()
+                notifySignals[device.address] = sentSignal
+                val ok = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    server.notifyCharacteristicChanged(device, charData, false, slice) == BluetoothStatusCodes.SUCCESS
+                } else {
+                    @Suppress("DEPRECATION")
+                    charData.value = slice
+                    @Suppress("DEPRECATION")
+                    server.notifyCharacteristicChanged(device, charData, false)
+                }
+                if (!ok) {
+                    notifySignals.remove(device.address)
+                    break
+                }
+                withTimeoutOrNull(1500L) { sentSignal.await() }
+                offset = end
             }
-            if (!ok) {
-                notifySignals.remove(device.address)
-                break
-            }
-            withTimeoutOrNull(1500L) { sentSignal.await() }
-            offset = end
         }
     }
 }
@@ -449,8 +497,25 @@ class BlePhoneClient(
     private val nearbySeenAtMap = ConcurrentHashMap<String, Long>()
     private val nearbyDistMap = ConcurrentHashMap<String, Float>()
     private val lastEmitAtMap = ConcurrentHashMap<String, Long>()
+    private val lastSeenAnyAtMap = ConcurrentHashMap<String, Long>()
     var isScanning: Boolean = false
         private set
+
+    fun pruneStaleCache(maxAgeMs: Long = 120_000L) {
+        val cutoff = System.currentTimeMillis() - maxAgeMs
+        val staleAddrs = lastSeenAnyAtMap.entries
+            .filter { it.value < cutoff }
+            .map { it.key }
+        for (addr in staleAddrs) {
+            lastSeenAnyAtMap.remove(addr)
+            emaRssiMap.remove(addr)
+            nearbySeenAtMap.remove(addr)
+            nearbyDistMap.remove(addr)
+            lastEmitAtMap.remove(addr)
+        }
+        nearbySeenAtMap.entries.removeIf { it.value < cutoff }
+        lastEmitAtMap.entries.removeIf { it.value < cutoff }
+    }
 
     fun hasRecentNearbyBleSighting(maxAgeMs: Long = 12_000L): Boolean {
         val cutoff = System.currentTimeMillis() - maxAgeMs
@@ -509,6 +574,7 @@ class BlePhoneClient(
                 val addr = device.address
                 val rawRssi = result.rssi
                 val now = System.currentTimeMillis()
+                lastSeenAnyAtMap[addr] = now
                 val prevEma = emaRssiMap[addr]
                 val smoothedRssi = if (prevEma == null) {
                     rawRssi.toDouble()
@@ -645,13 +711,15 @@ class BlePhoneClient(
             }.toString() + "\n").toByteArray(Charsets.UTF_8)
 
             var gattRef: BluetoothGatt? = null
+            var discoverFallbackJob: Job? = null
             try {
                 withTimeout(10_000L) {
+                    val timeoutScope = this
                     val readyDeferred = CompletableDeferred<Pair<BluetoothGatt, BluetoothGattCharacteristic>>()
                     val ackDeferred = CompletableDeferred<String>()
                     val negotiatedMtu = java.util.concurrent.atomic.AtomicInteger(23)
                     val ackBuffer = ByteArrayOutputStream()
-                    var currentWriteSignal: CompletableDeferred<Boolean>? = null
+                    val currentWriteSignal = AtomicReference<CompletableDeferred<Boolean>?>(null)
                     val servicesStarted = java.util.concurrent.atomic.AtomicBoolean(false)
 
                     val cb = object : BluetoothGattCallback() {
@@ -660,7 +728,7 @@ class BlePhoneClient(
                                 val err = IllegalStateException("Mất kết nối BLE ($status)")
                                 if (!readyDeferred.isCompleted) readyDeferred.completeExceptionally(err)
                                 if (!ackDeferred.isCompleted) ackDeferred.completeExceptionally(err)
-                                currentWriteSignal?.complete(false)
+                                currentWriteSignal.getAndSet(null)?.complete(false)
                                 return
                             }
                             if (newState == BluetoothProfile.STATE_CONNECTED) {
@@ -670,7 +738,7 @@ class BlePhoneClient(
                                         gatt.discoverServices()
                                     }
                                 } else {
-                                    CoroutineScope(Dispatchers.IO).launch {
+                                    discoverFallbackJob = timeoutScope.launch {
                                         delay(1200L)
                                         if (!readyDeferred.isCompleted && servicesStarted.compareAndSet(false, true)) {
                                             runCatching { gatt.discoverServices() }
@@ -681,6 +749,7 @@ class BlePhoneClient(
                         }
 
                         override fun onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) {
+                            discoverFallbackJob?.cancel()
                             if (status == BluetoothGatt.GATT_SUCCESS) {
                                 negotiatedMtu.set(mtu)
                             }
@@ -733,7 +802,7 @@ class BlePhoneClient(
                             characteristic: BluetoothGattCharacteristic,
                             status: Int
                         ) {
-                            currentWriteSignal?.complete(status == BluetoothGatt.GATT_SUCCESS)
+                            currentWriteSignal.getAndSet(null)?.complete(status == BluetoothGatt.GATT_SUCCESS)
                         }
 
                         @Deprecated("Deprecated in API 33")
@@ -765,7 +834,7 @@ class BlePhoneClient(
                         val end = min(offset + chunkSize, payload.size)
                         val chunk = payload.copyOfRange(offset, end)
                         val signal = CompletableDeferred<Boolean>()
-                        currentWriteSignal = signal
+                        currentWriteSignal.set(signal)
 
                         val initiated = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                             connectedGatt.writeCharacteristic(
@@ -782,7 +851,10 @@ class BlePhoneClient(
                             connectedGatt.writeCharacteristic(charData)
                         }
 
-                        if (!initiated) error("Ghi gói BLE thất bại")
+                        if (!initiated) {
+                            currentWriteSignal.set(null)
+                            error("Ghi gói BLE thất bại")
+                        }
                         val writeOk = signal.await()
                         if (!writeOk) error("Box từ chối gói BLE")
                         offset = end
@@ -796,6 +868,7 @@ class BlePhoneClient(
                     resp.optString("message", "Đã gửi qua BLE tới $bleAddress")
                 }
             } finally {
+                discoverFallbackJob?.cancel()
                 runCatching { gattRef?.disconnect() }
                 runCatching { gattRef?.close() }
             }
